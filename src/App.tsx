@@ -709,44 +709,58 @@ export default function App() {
 
     setCloudApiError(null)
 
+    const mapCloudJobToPrintJob = (cj: CloudPrintJob, status: JobStatus): PrintJob => {
+      const customerName = cj.customer_name || 'Customer'
+      const fileName = cj.file_name || 'document.pdf'
+      const isColor = cj.color_mode === 'color' || /color/i.test(customerName)
+      return {
+        id: `cloud_${cj.id}`,
+        token: generatePickupToken(cj.id),
+        cloud_job_id: String(cj.id),
+        name: fileName,
+        device: `Cloud: ${customerName}`,
+        user: customerName,
+        pages: cj.pages || 1,
+        bytes: cj.file_size || 0,
+        format: cj.content_type?.includes('pdf') ? 'pdf' : 'jpg',
+        status,
+        message: status === 'completed' ? 'Printed' : `Cloud Order from ${customerName}`,
+        printer: '',
+        file_url: status === 'pending' ? auraApi.getJobDownloadUrl(cj.id) : '',
+        channel: 'cloud',
+        customer: customerName,
+        color_mode: isColor ? 'color' : 'bw',
+        copies: cj.copies || 1,
+        duplex: /duplex/i.test(customerName) ? 'duplexlong' : 'simplex',
+        rotation: 0,
+        page_range: '',
+        payment_status: cj.payment_status === 'paid' ? 'paid_cash' : 'unpaid',
+        is_card: cj.is_card === 1,
+        created_at: cj.created_at,
+      }
+    }
+
+    // Fetch recent printed history once on sign-in (avoids extra D1 reads in the 3s polling loop)
+    auraApi
+      .fetchJobs(activeShopId, 'printed')
+      .then(history => {
+        if (!history || history.length === 0) return
+        const printedHistory = history.slice(0, 50).map(cj => mapCloudJobToPrintJob(cj, 'completed'))
+        setJobs(prev => {
+          const existingIds = new Set(prev.map(j => j.id))
+          const missing = printedHistory.filter(j => !existingIds.has(j.id))
+          return missing.length > 0 ? [...prev, ...missing] : prev
+        })
+      })
+      .catch(() => {})
+
     const fetchPendingCloudJobs = async () => {
       try {
         const data = await auraApi.fetchJobs(activeShopId, 'pending')
         setCloudApiError(null)
 
         if (data) {
-          const pendingCloudJobs: PrintJob[] = data.map((cj: CloudPrintJob) => {
-            const customerName = cj.customer_name || 'Customer'
-            const fileName = cj.file_name || 'document.pdf'
-            const isColor = cj.color_mode === 'color' || /color/i.test(customerName)
-            const downloadUrl = auraApi.getJobDownloadUrl(cj.id)
-
-            return {
-              id: `cloud_${cj.id}`,
-              token: generatePickupToken(cj.id),
-              cloud_job_id: String(cj.id),
-              name: fileName,
-              device: `Cloud: ${customerName}`,
-              user: customerName,
-              pages: cj.pages || 1,
-              bytes: cj.file_size || 0,
-              format: cj.content_type?.includes('pdf') ? 'pdf' : 'jpg',
-              status: 'pending' as JobStatus,
-              message: `Cloud Order from ${customerName}`,
-              printer: '',
-              file_url: downloadUrl,
-              channel: 'cloud' as const,
-              customer: customerName,
-              color_mode: isColor ? ('color' as const) : ('bw' as const),
-              copies: cj.copies || 1,
-              duplex: /duplex/i.test(customerName) ? 'duplexlong' : 'simplex',
-              rotation: 0,
-              page_range: '',
-              payment_status: 'unpaid' as PaymentStatus,
-              is_card: cj.is_card === 1,
-              created_at: cj.created_at,
-            }
-          })
+          const pendingCloudJobs: PrintJob[] = data.map(cj => mapCloudJobToPrintJob(cj, 'pending'))
 
           setJobs(prev => {
             const prevMap = new Map(prev.map(j => [j.id, j]))
