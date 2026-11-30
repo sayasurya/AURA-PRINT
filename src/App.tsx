@@ -1,0 +1,4213 @@
+const IPP_PORT = 8631
+
+import { useState, useEffect, useRef, useMemo } from 'react'
+import {
+  Printer, Settings, Wifi, FileText, Check, X, Moon, Sun,
+  Copy, AlertTriangle, Loader2, FolderOpen, ChevronRight, RefreshCw, Plus, Send,
+  QrCode, Globe, ShieldCheck, ShieldAlert, Network, HelpCircle, Palette, Monitor,
+  Cloud, Store, ExternalLink, Volume2, VolumeX, Sparkles, CheckCircle2,
+  Lock, Unlock, LogOut, Mail, Phone, MessageSquare, Laptop, ArrowRightLeft,
+  Search, RotateCw, Download, Pause, Play, Receipt, ArrowUp, IndianRupee,
+  UploadCloud, Eye, Minus, KeyRound, PanelLeftClose, PanelLeftOpen, SlidersHorizontal
+} from 'lucide-react'
+import { QRCodeSVG } from 'qrcode.react'
+import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
+import { Input } from '@/components/ui/input'
+import { invoke as tauriInvoke } from '@tauri-apps/api/core'
+import { listen as tauriListen, UnlistenFn } from '@tauri-apps/api/event'
+import { openPath, openUrl } from '@tauri-apps/plugin-opener'
+
+const hasTauriRuntime = (): boolean =>
+  typeof window !== 'undefined' &&
+  Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
+
+async function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!hasTauriRuntime()) {
+    throw new Error('Desktop runtime unavailable in web mode')
+  }
+  return tauriInvoke<T>(cmd, args)
+}
+
+async function listen<T>(event: string, handler: (event: { payload: T }) => void): Promise<UnlistenFn> {
+  if (!hasTauriRuntime()) {
+    return () => {}
+  }
+  return tauriListen<T>(event, handler)
+}
+import { auraApi, getShopToken, setShopToken, clearShopToken, type ShopRecord, type CloudPrintJob } from './api/client'
+import { LogoLoader } from './components/LogoLoader'
+
+type JobStatus = 'pending' | 'printing' | 'completed' | 'error' | 'canceled'
+type PaymentStatus = 'unpaid' | 'paid_cash' | 'paid_upi' | 'khata'
+type DuplexMode = 'simplex' | 'duplexlong' | 'duplexshort'
+
+type PricingConfig = {
+  currency: string
+  bwSingle: number
+  bwDuplex: number
+  colorSingle: number
+  cardScan: number
+}
+
+type PrintJob = {
+  id: number | string
+  local_job_id?: number
+  token?: string
+  name: string
+  device: string
+  user: string
+  pages: number
+  bytes: number
+  format: string
+  status: JobStatus
+  message: string
+  printer: string
+  file_path?: string
+  file_url?: string
+  channel?: 'wifi' | 'web' | 'relay' | 'cloud' | 'walkin'
+  customer?: string
+  color_mode?: 'bw' | 'color'
+  copies?: number
+  duplex?: DuplexMode
+  page_range?: string
+  rotation?: number
+  is_card?: boolean
+  cloud_job_id?: string
+  custom_price?: number
+  payment_status?: PaymentStatus
+  created_at?: string
+}
+
+type PrinterInfo = {
+  name: string
+  uri: string
+  isSelf: boolean
+  online: boolean
+}
+
+type RelayStatus = {
+  host: string
+  url: string
+  forwarding: boolean
+  warning: string
+}
+
+type DiscoveredHost = {
+  name: string
+  ip: string
+  port: number
+  host: string
+  url: string
+}
+
+const statusStyle: Record<JobStatus, string> = {
+  pending: 'bg-yellow-500/15 text-yellow-600 dark:text-yellow-400',
+  printing: 'bg-sky-500/15 text-sky-600 dark:text-sky-400',
+  completed: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
+  error: 'bg-red-500/15 text-red-600 dark:text-red-400',
+  canceled: 'bg-muted text-muted-foreground',
+}
+
+const statusLabel: Record<JobStatus, string> = {
+  pending: 'Pending',
+  printing: 'Printing…',
+  completed: 'Printed',
+  error: 'Failed',
+  canceled: 'Rejected',
+}
+
+function playDoorbellChime(muted = false, volume = 0.22) {
+  if (muted || volume <= 0) return
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const audioCtx = new AudioCtx()
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume()
+    }
+    const now = audioCtx.currentTime
+    const vol = Math.min(1, Math.max(0.01, volume))
+
+    // First tone (E5 ~ 659 Hz)
+    const osc1 = audioCtx.createOscillator()
+    const gain1 = audioCtx.createGain()
+    osc1.type = 'sine'
+    osc1.frequency.setValueAtTime(659.25, now)
+    gain1.gain.setValueAtTime(vol, now)
+    gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.35)
+    osc1.connect(gain1)
+    gain1.connect(audioCtx.destination)
+    osc1.start(now)
+    osc1.stop(now + 0.35)
+
+    // Second tone (C5 ~ 523 Hz)
+    const osc2 = audioCtx.createOscillator()
+    const gain2 = audioCtx.createGain()
+    osc2.type = 'sine'
+    osc2.frequency.setValueAtTime(523.25, now + 0.16)
+    gain2.gain.setValueAtTime(vol, now + 0.16)
+    gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.65)
+    osc2.connect(gain2)
+    gain2.connect(audioCtx.destination)
+    osc2.start(now + 0.16)
+    osc2.stop(now + 0.65)
+  } catch (e) {
+    console.warn('Audio chime warning:', e)
+  }
+}
+
+function generatePickupToken(id: number | string): string {
+  const s = String(id)
+  let hash = 0
+  for (let i = 0; i < s.length; i++) {
+    hash = (hash * 31 + s.charCodeAt(i)) % 9000
+  }
+  return String(1000 + Math.abs(hash))
+}
+
+function calculateJobCost(job: PrintJob, pricing: PricingConfig): number {
+  if (typeof job.custom_price === 'number' && !Number.isNaN(job.custom_price)) {
+    return job.custom_price
+  }
+  const pages = Math.max(1, job.pages || 1)
+  const copies = Math.max(1, job.copies || 1)
+  if (job.is_card) {
+    return copies * pricing.cardScan
+  }
+  if (job.color_mode === 'color') {
+    return pages * copies * pricing.colorSingle
+  }
+  const isDuplex = job.duplex === 'duplexlong' || job.duplex === 'duplexshort'
+  const rate = isDuplex ? pricing.bwDuplex : pricing.bwSingle
+  return pages * copies * rate
+}
+
+function HostOption({
+  title,
+  subtitle,
+  address,
+  selected,
+  disabled,
+  onSelect,
+}: {
+  title: string
+  subtitle?: string
+  address?: string
+  selected: boolean
+  disabled?: boolean
+  onSelect: () => void
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onSelect}
+      aria-pressed={selected}
+      className={`w-full text-left flex items-center gap-3 p-4 transition-colors
+        ${selected ? 'bg-primary/10' : 'hover:bg-muted/50'}
+        ${disabled ? 'opacity-60 cursor-not-allowed' : ''}`}
+    >
+      <span
+        className={`w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center
+          ${selected ? 'border-primary' : 'border-muted-foreground/40'}`}
+      >
+        {selected && <span className="w-2 h-2 rounded-full bg-primary" />}
+      </span>
+      <span className="flex flex-col gap-0.5 min-w-0 flex-1">
+        <span className={`text-sm truncate ${selected ? 'font-medium' : ''}`}>{title}</span>
+        {subtitle && <span className="text-xs text-muted-foreground truncate">{subtitle}</span>}
+      </span>
+      {address && (
+        <span className="font-mono text-xs text-muted-foreground shrink-0 select-all">{address}</span>
+      )}
+    </button>
+  )
+}
+
+const PERMANENT_PUBLIC_URL =
+  typeof window !== 'undefined' &&
+  !Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) &&
+  window.location.protocol.startsWith('http') &&
+  !window.location.hostname.includes('localhost') &&
+  !window.location.hostname.includes('127.0.0.1')
+    ? window.location.origin
+    : 'https://auraprint.sayasurya15.workers.dev'
+
+function getDefaultPublicUrl(): string {
+  return PERMANENT_PUBLIC_URL
+}
+
+function sanitizePublicUrl(_url: string | null | undefined): string {
+  return PERMANENT_PUBLIC_URL
+}
+
+export default function App() {
+  // Broadcast & network
+  const [isBroadcasting, setIsBroadcasting] = useState(false)
+  const [broadcastError, setBroadcastError] = useState('')
+  const [serverUrl, setServerUrl] = useState<string>('')
+  const [localIps, setLocalIps] = useState<string[]>([])
+  const [availablePrinters, setAvailablePrinters] = useState<PrinterInfo[]>([])
+
+  // Dual Printer Selection (B&W vs Color)
+  const [selectedBwPrinter, setSelectedBwPrinter] = useState<string>(() => {
+    return localStorage.getItem('nearby_selected_bw_printer') || localStorage.getItem('nearby_selected_printer') || ''
+  })
+  const [selectedColorPrinter, setSelectedColorPrinter] = useState<string>(() => {
+    return localStorage.getItem('nearby_selected_color_printer') || ''
+  })
+
+  const [isFetchingPrinters, setIsFetchingPrinters] = useState(true)
+  const [isRefreshing, setIsRefreshing] = useState(false)
+
+  // Network & IP selection state
+  const [selectedIp, setSelectedIp] = useState<string>(() => {
+    return localStorage.getItem('nearby_selected_ip') || ''
+  })
+  const [hostnameUrl, setHostnameUrl] = useState<string>('')
+  const [useHostnameQr, setUseHostnameQr] = useState<boolean>(() => {
+    return localStorage.getItem('nearby_use_hostname_qr') === 'true'
+  })
+  const [firewallStatus, setFirewallStatus] = useState<string>('')
+  const [isFixingFirewall, setIsFixingFirewall] = useState<boolean>(false)
+
+  // Dual-channel auto-print controls
+  const [autoPrintWifi, setAutoPrintWifi] = useState<boolean>(() => {
+    return localStorage.getItem('nearby_autoprint_wifi') === 'true'
+  })
+  const [autoPrintWeb, setAutoPrintWeb] = useState<boolean>(() => {
+    return localStorage.getItem('nearby_autoprint_web') === 'true'
+  })
+  const [autoPrintCloud, setAutoPrintCloud] = useState<boolean>(() => {
+    return localStorage.getItem('nearby_autoprint_cloud') === 'true'
+  })
+
+  // Permanent SaaS Shop Setup
+  const [shopId, setShopId] = useState<string>(() => {
+    const saved = localStorage.getItem('nearby_shop_unique_id')
+    if ((saved === 'default_prints' || saved === 'auraprint_demo') && localStorage.getItem('nearby_shop_configured') !== 'true') return ''
+    return saved || ''
+  })
+  const [shopName, setShopName] = useState<string>(() => {
+    const saved = localStorage.getItem('nearby_shop_name')
+    if ((saved === 'Print Studio' || saved === 'Demo Prints') && localStorage.getItem('nearby_shop_configured') !== 'true') return ''
+    return saved || ''
+  })
+  const [ownerName, setOwnerName] = useState<string>(() => {
+    const saved = localStorage.getItem('nearby_owner_name')
+    if ((saved === 'Studio Owner' || saved === 'Demo Owner') && localStorage.getItem('nearby_shop_configured') !== 'true') return ''
+    return saved || ''
+  })
+  const [publicAppUrl, setPublicAppUrl] = useState<string>(() => {
+    const saved = localStorage.getItem('nearby_public_app_url')
+    const sanitized = sanitizePublicUrl(saved)
+    if (saved !== sanitized) {
+      localStorage.setItem('nearby_public_app_url', sanitized)
+    }
+    return sanitized
+  })
+  const [isSavingShop, setIsSavingShop] = useState(false)
+  const [shopSaveSuccess, setShopSaveSuccess] = useState(false)
+  const [showShopModal, setShowShopModal] = useState<boolean>(() => {
+    const savedId = localStorage.getItem('nearby_shop_unique_id')
+    const savedName = localStorage.getItem('nearby_shop_name')
+    const isConfigured = localStorage.getItem('nearby_shop_configured') === 'true'
+    return !savedId || !savedName || !isConfigured
+  })
+  const [isCloudConnected, setIsCloudConnected] = useState(true)
+  const [copiedLink, setCopiedLink] = useState(false)
+  const [copiedLocalLink, setCopiedLocalLink] = useState(false)
+  const [copiedIpp, setCopiedIpp] = useState(false)
+
+  // Counter View Selection: 'both' | 'wifi' | 'cloud'
+  const [counterTab, setCounterTab] = useState<'both' | 'wifi' | 'cloud'>(() => {
+    return (localStorage.getItem('nearby_counter_tab') as 'both' | 'wifi' | 'cloud') || 'cloud'
+  })
+  const [modalQrTab, setModalQrTab] = useState<'wifi' | 'cloud'>('cloud')
+
+  // Sidebar & Active Workspace Panel (eliminates doom-scrolling)
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => localStorage.getItem('auraprint_sidebar_open') !== 'false')
+  const [activePanel, setActivePanel] = useState<'queue' | 'qr' | 'printers' | 'accounts'>('queue')
+  const [expandedJobOptions, setExpandedJobOptions] = useState<Record<string | number, boolean>>({})
+
+  // Queue View Filter: 'all' | 'cloud' | 'wifi' | 'completed'
+  const [queueFilter, setQueueFilter] = useState<'all' | 'cloud' | 'wifi' | 'completed'>('all')
+  const [cloudApiError, setCloudApiError] = useState<string | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [isSpoolerPaused, setIsSpoolerPaused] = useState(false)
+  const isSpoolerPausedRef = useRef(false)
+  const [chimeMuted, setChimeMuted] = useState<boolean>(() => localStorage.getItem('auraprint_chime_muted') === 'true')
+  const chimeMutedRef = useRef(chimeMuted)
+  const [previewJob, setPreviewJob] = useState<PrintJob | null>(null)
+  const [resolvedPreviewUrl, setResolvedPreviewUrl] = useState<string>('')
+  const [previewLoading, setPreviewLoading] = useState<boolean>(false)
+  const [previewError, setPreviewError] = useState<string>('')
+  const previewIframeRef = useRef<HTMLIFrameElement>(null)
+  const jobBlobCacheRef = useRef<Map<string | number, string>>(new Map())
+  const [isDraggingFile, setIsDraggingFile] = useState(false)
+
+  // Cache a job's file into a local Blob URL so Preview & Reprint always work even after R2 auto-deletion
+  const cacheJobBlobUrl = async (job: PrintJob): Promise<string> => {
+    const cached = jobBlobCacheRef.current.get(job.id)
+    if (cached) return cached
+
+    const rawUrl = job.file_url || ''
+    if (!rawUrl) throw new Error('No document URL available')
+    if (rawUrl.startsWith('blob:') || rawUrl.startsWith('data:')) {
+      jobBlobCacheRef.current.set(job.id, rawUrl)
+      return rawUrl
+    }
+
+    const res = await fetch(rawUrl)
+    if (!res.ok) {
+      throw new Error('File has already been deleted from cloud storage')
+    }
+    const respType = (res.headers.get('content-type') || '').toLowerCase()
+    if (respType.includes('text/html') || respType.includes('application/json')) {
+      throw new Error('Document file is no longer available')
+    }
+
+    const isPdf =
+      job.format === 'pdf' ||
+      job.name.toLowerCase().endsWith('.pdf') ||
+      rawUrl.toLowerCase().includes('.pdf') ||
+      respType.includes('pdf')
+
+    const buf = await res.arrayBuffer()
+    const blob = new Blob([buf], { type: isPdf ? 'application/pdf' : (respType || 'image/jpeg') })
+    const blobUrl = URL.createObjectURL(blob)
+    jobBlobCacheRef.current.set(job.id, blobUrl)
+    return blobUrl
+  }
+
+  // Trigger Chrome / browser native print dialog directly on a Blob URL
+  const triggerBrowserPrint = (url: string, isPdf: boolean) => {
+    if (!url) return
+    if (isPdf) {
+      const iframe = document.createElement('iframe')
+      iframe.style.position = 'fixed'
+      iframe.style.right = '0'
+      iframe.style.bottom = '0'
+      iframe.style.width = '0'
+      iframe.style.height = '0'
+      iframe.style.border = '0'
+      iframe.src = url
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus()
+          iframe.contentWindow?.print()
+        } catch {
+          window.open(url, '_blank')
+        }
+        setTimeout(() => {
+          iframe.remove()
+        }, 60_000)
+      }
+      document.body.appendChild(iframe)
+    } else {
+      const w = window.open('', '_blank', 'width=800,height=900')
+      if (!w) {
+        window.open(url, '_blank')
+        return
+      }
+      w.document.write(
+        `<html><head><title>Print</title><style>body{margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;}img{max-width:100%;max-height:100vh;object-fit:contain;}</style></head><body><img src="${url}" onload="window.print();" /></body></html>`
+      )
+      w.document.close()
+    }
+  }
+
+  // Resolve remote PDF/image URLs into local Blob URLs so Chrome/WebView2 native PDF viewer renders cleanly
+  useEffect(() => {
+    let cancelled = false
+
+    if (!previewJob?.file_url) {
+      setResolvedPreviewUrl('')
+      setPreviewError('')
+      setPreviewLoading(false)
+      return
+    }
+
+    setPreviewError('')
+    const cached = jobBlobCacheRef.current.get(previewJob.id)
+    if (cached) {
+      setResolvedPreviewUrl(cached)
+      setPreviewLoading(false)
+      return
+    }
+
+    setPreviewLoading(true)
+    cacheJobBlobUrl(previewJob)
+      .then(url => {
+        if (!cancelled) {
+          setResolvedPreviewUrl(url)
+          setPreviewError('')
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setResolvedPreviewUrl('')
+          setPreviewError(err instanceof Error ? err.message : 'Unable to load preview')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [previewJob?.id, previewJob?.file_url])
+
+  useEffect(() => {
+    localStorage.setItem('auraprint_sidebar_open', String(sidebarOpen))
+  }, [sidebarOpen])
+
+  // Pricing & Billing Config
+  const [pricing, setPricing] = useState<PricingConfig>(() => {
+    try {
+      const saved = localStorage.getItem('auraprint_pricing')
+      if (saved) return JSON.parse(saved)
+    } catch {}
+    return {
+      currency: '₹',
+      bwSingle: 2,
+      bwDuplex: 3,
+      colorSingle: 10,
+      cardScan: 30,
+    }
+  })
+
+  // Staff Security & Cashier PIN Lock
+  const [ownerPin, setOwnerPin] = useState<string>(() => localStorage.getItem('auraprint_owner_pin') || '')
+  const [isStaffLocked, setIsStaffLocked] = useState<boolean>(() => Boolean(localStorage.getItem('auraprint_owner_pin')))
+  const [showPinPrompt, setShowPinPrompt] = useState(false)
+  const [pinInput, setPinInput] = useState('')
+  const [pinError, setPinError] = useState('')
+
+  const [showQrModal, setShowQrModal] = useState(false)
+  const [printStandeeType, setPrintStandeeType] = useState<'cloud' | 'wifi'>('cloud')
+  const [showHelpModal, setShowHelpModal] = useState(false)
+  const [isRejectingAll, setIsRejectingAll] = useState(false)
+  const APP_VERSION = '0.2.0'
+  const [updateStatus, setUpdateStatus] = useState<'idle' | 'checking' | 'up-to-date' | 'available' | 'error'>('idle')
+  const [latestRelease, setLatestRelease] = useState<{ tag: string; url: string; name?: string } | null>(null)
+  const [releaseHistory, setReleaseHistory] = useState<Array<{ tag: string; name?: string; publishedAt?: string; url: string; windowsUrl?: string; macUrl?: string }>>([])
+  const [updateError, setUpdateError] = useState('')
+
+  // Shop Configuration, Mandatory Google OAuth & Permanent Shop ID Lock
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authSession, setAuthSession] = useState<{ user?: { id?: string; email?: string; name?: string; picture?: string; role?: string } } | null>(null)
+  const [authError, setAuthError] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
+  const [needsShopSetup, setNeedsShopSetup] = useState(false)
+  const [onboardingError, setOnboardingError] = useState('')
+  const [deviceId] = useState<string>(() => {
+    const saved = localStorage.getItem('nearby_device_id')
+    if (saved) return saved
+    const generated = `pc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    localStorage.setItem('nearby_device_id', generated)
+    return generated
+  })
+  const [shopLocked, setShopLocked] = useState<boolean>(() => {
+    const savedId = localStorage.getItem('nearby_shop_unique_id')
+    const isConfigured = localStorage.getItem('nearby_shop_configured') === 'true'
+    return localStorage.getItem('nearby_shop_locked') === 'true' || Boolean(savedId && isConfigured)
+  })
+
+  // Settings modal & sub-tab
+  const [showSettings, setShowSettings] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<'cloud' | 'network' | 'printers' | 'firewall' | 'relay' | 'pricing'>('cloud')
+  const [deviceName, setDeviceName] = useState<string>('')
+  const [isSavingName, setIsSavingName] = useState(false)
+
+  // Local relay
+  const [relayHost, setRelayHost] = useState('')
+  const [relayStatus, setRelayStatus] = useState<RelayStatus>({ host: '', url: '', forwarding: false, warning: '' })
+  const [relayWarning, setRelayWarning] = useState('')
+  const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredHost[]>([])
+  const [isSavingRelay, setIsSavingRelay] = useState(false)
+  const [relayBusy, setRelayBusy] = useState(false)
+  const [relayResult, setRelayResult] = useState<{ ok: boolean; message: string } | null>(null)
+  const [proxyError, setProxyError] = useState('')
+  const [firewallOk, setFirewallOk] = useState<boolean>(true)
+
+  // Theme & persistent jobs
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    return (localStorage.getItem('nearby_theme') as 'light' | 'dark') || 'dark'
+  })
+  const [jobs, setJobs] = useState<PrintJob[]>(() => {
+    try {
+      const saved = localStorage.getItem('auraprint_jobs_history')
+      if (saved) return JSON.parse(saved)
+    } catch {}
+    return []
+  })
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('auraprint_jobs_history', JSON.stringify(jobs.slice(0, 150)))
+    } catch {}
+  }, [jobs])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('auraprint_pricing', JSON.stringify(pricing))
+    } catch {}
+  }, [pricing])
+
+  useEffect(() => {
+    chimeMutedRef.current = chimeMuted
+    localStorage.setItem('auraprint_chime_muted', String(chimeMuted))
+  }, [chimeMuted])
+
+  useEffect(() => {
+    isSpoolerPausedRef.current = isSpoolerPaused
+  }, [isSpoolerPaused])
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark')
+    localStorage.setItem('nearby_theme', theme)
+  }, [theme])
+
+  // Dynamic environment detection (Tauri binary vs Web dev preview)
+  const isTauri = typeof window !== 'undefined' && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
+  const activePort = isTauri ? IPP_PORT : (window.location.port ? Number(window.location.port) : IPP_PORT)
+
+  // Refs for auto-printing without stale closures
+  const autoPrintWifiRef = useRef(autoPrintWifi)
+  const autoPrintWebRef = useRef(autoPrintWeb)
+  const autoPrintCloudRef = useRef(autoPrintCloud)
+  const selectedBwPrinterRef = useRef(selectedBwPrinter)
+  const selectedColorPrinterRef = useRef(selectedColorPrinter)
+  const inFlight = useRef<Set<number | string>>(new Set())
+
+  useEffect(() => {
+    autoPrintWifiRef.current = autoPrintWifi
+    localStorage.setItem('nearby_autoprint_wifi', String(autoPrintWifi))
+  }, [autoPrintWifi])
+
+  useEffect(() => {
+    autoPrintWebRef.current = autoPrintWeb
+    localStorage.setItem('nearby_autoprint_web', String(autoPrintWeb))
+  }, [autoPrintWeb])
+
+  useEffect(() => {
+    autoPrintCloudRef.current = autoPrintCloud
+    localStorage.setItem('nearby_autoprint_cloud', String(autoPrintCloud))
+  }, [autoPrintCloud])
+
+  useEffect(() => {
+    selectedBwPrinterRef.current = selectedBwPrinter
+    localStorage.setItem('nearby_selected_bw_printer', selectedBwPrinter)
+    if (selectedBwPrinter) {
+      invoke('set_selected_printer', { printer: selectedBwPrinter }).catch(() => {})
+    }
+  }, [selectedBwPrinter])
+
+  useEffect(() => {
+    selectedColorPrinterRef.current = selectedColorPrinter
+    localStorage.setItem('nearby_selected_color_printer', selectedColorPrinter)
+  }, [selectedColorPrinter])
+
+  // Resolve target printer based on job color mode
+  const getJobPrinter = (colorMode?: 'bw' | 'color'): string => {
+    if (colorMode === 'color') {
+      return selectedColorPrinterRef.current || selectedBwPrinterRef.current
+    }
+    return selectedBwPrinterRef.current || selectedColorPrinterRef.current
+  }
+
+  // Load printer name & initial relay status on mount (Desktop only)
+  useEffect(() => {
+    if (!hasTauriRuntime()) return
+    invoke<string>('get_printer_name')
+      .then(setDeviceName)
+      .catch(() => {})
+    invoke<RelayStatus>('get_relay_status')
+      .then(status => {
+        setRelayStatus(status)
+        setRelayHost(status.host)
+        setRelayWarning(status.warning)
+      })
+      .catch(() => {})
+    invoke<{ running: boolean; error: string }>('get_local_proxy_status')
+      .then(status => setProxyError(status.running ? '' : status.error))
+      .catch(() => {})
+    invoke('start_discovery').catch(e => console.error('Failed to start discovery:', e))
+    invoke<DiscoveredHost[]>('get_discovered_hosts')
+      .then(setDiscoveredHosts)
+      .catch(() => {})
+    invoke<boolean>('check_firewall_status')
+      .then(setFirewallOk)
+      .catch(() => {})
+  }, [])
+
+  // Listen for discovered hosts (Desktop only)
+  useEffect(() => {
+    if (!hasTauriRuntime()) return
+    let unlisten: UnlistenFn | undefined
+    let cancelled = false
+    listen<DiscoveredHost[]>('discovered-hosts', e => {
+      if (!cancelled) setDiscoveredHosts(e.payload)
+    })
+      .then(fn => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch(e => console.error('Failed to subscribe to discovered hosts:', e))
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
+
+  // Listen for relay warnings (Desktop only)
+  useEffect(() => {
+    if (!hasTauriRuntime()) return
+    let unlisten: UnlistenFn | undefined
+    let cancelled = false
+    listen<string>('relay-warning', e => {
+      if (!cancelled) setRelayWarning(e.payload)
+    })
+      .then(fn => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch(e => console.error('Failed to subscribe to relay warnings:', e))
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
+
+  // Load network details & IPs on mount (Desktop only)
+  useEffect(() => {
+    if (!hasTauriRuntime()) return
+    invoke<{ ip: string; all_ips: string[]; hostname: string; hostname_url: string }>('get_network_details')
+      .then(net => {
+        setHostnameUrl(net.hostname_url)
+        if (net.all_ips && net.all_ips.length > 0) {
+          setLocalIps(net.all_ips)
+          if (!selectedIp || !net.all_ips.includes(selectedIp)) {
+            const best = net.ip || net.all_ips[0]
+            setSelectedIp(best)
+            localStorage.setItem('nearby_selected_ip', best)
+          }
+        }
+      })
+      .catch(() => {})
+  }, [])
+
+  // Cloudflare D1 Direct Query + 3-Second Edge Polling (strictly scoped to authenticated shopkeeper)
+  useEffect(() => {
+    const activeShopId = (shopId || '').trim().toLowerCase()
+    if (!authSession || needsShopSetup || !activeShopId) {
+      return
+    }
+
+    setCloudApiError(null)
+
+    const fetchPendingCloudJobs = async () => {
+      try {
+        const data = await auraApi.fetchJobs(activeShopId, 'pending')
+        setCloudApiError(null)
+
+        if (data) {
+          const pendingCloudJobs: PrintJob[] = data.map((cj: CloudPrintJob) => {
+            const customerName = cj.customer_name || 'Customer'
+            const fileName = cj.file_name || 'document.pdf'
+            const isColor = cj.color_mode === 'color' || /color/i.test(customerName)
+            const downloadUrl = auraApi.getJobDownloadUrl(cj.id)
+
+            return {
+              id: `cloud_${cj.id}`,
+              token: generatePickupToken(cj.id),
+              cloud_job_id: String(cj.id),
+              name: fileName,
+              device: `Cloud: ${customerName}`,
+              user: customerName,
+              pages: cj.pages || 1,
+              bytes: cj.file_size || 0,
+              format: cj.content_type?.includes('pdf') ? 'pdf' : 'jpg',
+              status: 'pending' as JobStatus,
+              message: `Cloud Order from ${customerName}`,
+              printer: '',
+              file_url: downloadUrl,
+              channel: 'cloud' as const,
+              customer: customerName,
+              color_mode: isColor ? ('color' as const) : ('bw' as const),
+              copies: cj.copies || 1,
+              duplex: /duplex/i.test(customerName) ? 'duplexlong' : 'simplex',
+              rotation: 0,
+              page_range: '',
+              payment_status: 'unpaid' as PaymentStatus,
+              is_card: cj.is_card === 1,
+              created_at: cj.created_at,
+            }
+          })
+
+          setJobs(prev => {
+            const prevMap = new Map(prev.map(j => [j.id, j]))
+            const wifiJobs = prev.filter(j => j.channel !== 'cloud')
+            const localProcessedCloudJobs = prev.filter(j => j.channel === 'cloud' && j.status !== 'pending')
+            const localProcessedIds = new Set(localProcessedCloudJobs.map(j => j.cloud_job_id))
+
+            const activePendingCloud = pendingCloudJobs
+              .filter(j => !localProcessedIds.has(j.cloud_job_id))
+              .map(j => {
+                const existing = prevMap.get(j.id)
+                if (existing) {
+                  return {
+                    ...j,
+                    copies: existing.copies ?? j.copies,
+                    duplex: existing.duplex ?? j.duplex,
+                    page_range: existing.page_range ?? j.page_range,
+                    rotation: existing.rotation ?? j.rotation,
+                    color_mode: existing.color_mode ?? j.color_mode,
+                    custom_price: existing.custom_price,
+                    payment_status: existing.payment_status ?? j.payment_status,
+                  }
+                }
+                return j
+              })
+
+            const prevPendingIds = new Set(prev.filter(j => j.channel === 'cloud' && j.status === 'pending').map(j => j.cloud_job_id))
+            const newJobs = activePendingCloud.filter(j => !prevPendingIds.has(j.cloud_job_id))
+
+            if (newJobs.length > 0 && prev.length > 0) {
+              playDoorbellChime(chimeMutedRef.current)
+            }
+
+            if (autoPrintCloudRef.current && !isSpoolerPausedRef.current) {
+              newJobs.forEach(job => {
+                if (!inFlight.current.has(job.id)) {
+                  handleAcceptCloudJob(job)
+                }
+              })
+            }
+
+            return [...activePendingCloud, ...localProcessedCloudJobs, ...wifiJobs]
+          })
+        }
+      } catch (err: unknown) {
+        console.error('Cloudflare D1 query error:', err)
+        setCloudApiError(err instanceof Error ? err.message : String(err))
+      }
+    }
+
+    fetchPendingCloudJobs()
+    const pollInterval = setInterval(fetchPendingCloudJobs, 3000)
+    setIsCloudConnected(true)
+
+    return () => {
+      clearInterval(pollInterval)
+    }
+  }, [shopId, authSession?.user?.email, needsShopSetup])
+
+  // Desktop App Heartbeat: Update shops.last_active_at every 30 seconds to Cloudflare D1
+  useEffect(() => {
+    const activeShopId = (shopId || '').trim().toLowerCase()
+    if (!authSession || needsShopSetup || !activeShopId) return
+
+    const sendHeartbeat = () => {
+      auraApi.sendHeartbeat(activeShopId).catch(() => {})
+    }
+
+    sendHeartbeat()
+    const hb = setInterval(sendHeartbeat, 30_000)
+    return () => clearInterval(hb)
+  }, [shopId, authSession?.user?.email, needsShopSetup])
+
+  const hydrateAuthSession = async () => {
+    const token = getShopToken()
+    if (!token) {
+      setAuthSession(null)
+      setNeedsShopSetup(false)
+      setAuthLoading(false)
+      return
+    }
+    try {
+      const me = await auraApi.getAuthMe()
+      if (!me?.ok || !me.user) {
+        throw new Error('Invalid session')
+      }
+      setAuthSession({ user: me.user })
+      if (me.shop) {
+        const cleanId = me.shop.shop_id
+        const cleanName = me.shop.shop_name || ''
+        const cleanOwner = me.shop.owner_name || me.user.name || ''
+        localStorage.setItem('nearby_shop_unique_id', cleanId)
+        localStorage.setItem('nearby_shop_name', cleanName)
+        localStorage.setItem('nearby_owner_name', cleanOwner)
+        localStorage.setItem('nearby_shop_configured', 'true')
+        localStorage.setItem('nearby_shop_locked', 'true')
+        setShopId(cleanId)
+        setShopName(cleanName)
+        setOwnerName(cleanOwner)
+        setShopLocked(true)
+        setNeedsShopSetup(false)
+      } else {
+        setOwnerName(prev => prev || me.user.name || '')
+        setShopId(prev => prev === 'default_studio' ? '' : prev)
+        setNeedsShopSetup(true)
+      }
+      setAuthError('')
+    } catch (err: unknown) {
+      clearShopToken()
+      setAuthSession(null)
+      setNeedsShopSetup(false)
+      setAuthError(err instanceof Error ? err.message : 'Session verification failed')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const tokenFromUrl = params.get('auth_token')
+    const errorFromUrl = params.get('auth_error')
+    if (tokenFromUrl) {
+      setShopToken(tokenFromUrl)
+      window.history.replaceState({}, '', window.location.pathname)
+    } else if (errorFromUrl) {
+      setAuthError(`Google sign-in failed: ${errorFromUrl}`)
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+    hydrateAuthSession()
+  }, [])
+
+  useEffect(() => {
+    if (!hasTauriRuntime()) return
+    let unlisten: UnlistenFn | null = null
+    tauriListen<{ code?: string; search?: string; hash?: string }>('oauth-callback', async event => {
+      const searchStr = event.payload?.search || ''
+      const params = new URLSearchParams(searchStr.startsWith('?') ? searchStr.slice(1) : searchStr)
+      const token = params.get('auth_token')
+      const errParam = params.get('auth_error')
+      setAuthBusy(false)
+      if (errParam) {
+        setAuthError(`Google sign-in failed: ${errParam}`)
+        return
+      }
+      if (token) {
+        setShopToken(token)
+        setAuthLoading(true)
+        await hydrateAuthSession()
+      } else {
+        setAuthError('Google sign-in completed without a session token.')
+      }
+    })
+      .then(fn => {
+        unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      if (unlisten) unlisten()
+    }
+  }, [])
+
+  const handleGoogleLogin = async () => {
+    setAuthError('')
+    setAuthBusy(true)
+    try {
+      if (hasTauriRuntime()) {
+        const callbackUrl = await invoke<string>('start_google_oauth')
+        await openUrl(auraApi.getGoogleLoginUrl(callbackUrl))
+      } else {
+        const targetPath = window.location.pathname === '/' ? '/shop-panel' : window.location.pathname
+        const redirectTo = `${window.location.origin}${targetPath}`
+        window.location.href = auraApi.getGoogleLoginUrl(redirectTo)
+      }
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to start Google Sign-In')
+      setAuthBusy(false)
+    }
+  }
+
+  const handleOnboardingSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setOnboardingError('')
+
+    const trimmedShopName = shopName.trim()
+    const cleanId = shopId.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
+
+    if (!trimmedShopName) {
+      setOnboardingError('Please enter your Shop Name.')
+      return
+    }
+    if (!/^[a-z0-9_]{3,40}$/.test(cleanId)) {
+      setOnboardingError('Unique Shop ID must be 3–40 characters (lowercase letters, numbers, and _ only).')
+      return
+    }
+
+    setIsSavingShop(true)
+    try {
+      const cleanUrl = sanitizePublicUrl(publicAppUrl)
+      const resolvedOwner = ownerName.trim() || 'Store Counter'
+
+      // Save to Cloudflare D1
+      await auraApi.registerOrUpdateShop({
+        shop_id: cleanId,
+        shop_name: trimmedShopName,
+        owner_name: resolvedOwner,
+        device_id: deviceId,
+      })
+
+      localStorage.setItem('nearby_shop_unique_id', cleanId)
+      localStorage.setItem('nearby_shop_name', trimmedShopName)
+      localStorage.setItem('nearby_owner_name', resolvedOwner)
+      localStorage.setItem('nearby_public_app_url', cleanUrl)
+      localStorage.setItem('nearby_shop_configured', 'true')
+      localStorage.setItem('nearby_shop_locked', 'true')
+
+      setShopId(cleanId)
+      setShopName(trimmedShopName)
+      setOwnerName(resolvedOwner)
+      setPublicAppUrl(cleanUrl)
+      setShopLocked(true)
+      setNeedsShopSetup(false)
+      setShowShopModal(false)
+    } catch (err: unknown) {
+      setOnboardingError(err instanceof Error ? err.message : 'Failed to save shop details')
+    } finally {
+      setIsSavingShop(false)
+    }
+  }
+
+  const handleSignOut = async () => {
+    clearShopToken()
+    setAuthSession(null)
+    setAuthError('')
+    setNeedsShopSetup(false)
+    setJobs([])
+    setShopId('')
+    setShopName('')
+    setOwnerName('')
+    setShopLocked(false)
+    localStorage.removeItem('nearby_shop_unique_id')
+    localStorage.removeItem('nearby_shop_name')
+    localStorage.removeItem('nearby_owner_name')
+    localStorage.removeItem('nearby_shop_configured')
+    localStorage.removeItem('nearby_shop_locked')
+    setShowSettings(false)
+  }
+
+  const handleSaveShop = async () => {
+    const trimmedShopName = shopName.trim()
+    if (!trimmedShopName) {
+      alert('Please enter your Shop Name.')
+      return
+    }
+    let cleanId = shopId.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
+    if (!cleanId) {
+      cleanId = trimmedShopName.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '')
+    }
+    if (!cleanId) cleanId = 'shop_' + Math.floor(1000 + Math.random() * 9000)
+
+    const cleanUrl = sanitizePublicUrl(publicAppUrl)
+    setIsSavingShop(true)
+    setShopSaveSuccess(false)
+    try {
+      localStorage.setItem('nearby_shop_unique_id', cleanId)
+      localStorage.setItem('nearby_shop_name', trimmedShopName)
+      localStorage.setItem('nearby_owner_name', ownerName.trim())
+      localStorage.setItem('nearby_public_app_url', cleanUrl)
+      localStorage.setItem('nearby_shop_configured', 'true')
+      localStorage.setItem('nearby_shop_locked', 'true')
+      setShopId(cleanId)
+      setShopName(trimmedShopName)
+      setPublicAppUrl(cleanUrl)
+      setShopLocked(true)
+
+      // Save to Cloudflare D1
+      await auraApi.registerOrUpdateShop({
+        shop_id: cleanId,
+        shop_name: trimmedShopName,
+        owner_name: ownerName.trim() || 'Store Counter',
+        device_id: deviceId,
+      })
+
+      setShopSaveSuccess(true)
+      setTimeout(() => setShopSaveSuccess(false), 3000)
+      setShowShopModal(false)
+    } catch (err: unknown) {
+      console.error('Failed to save shop:', err)
+      alert(`Could not save shop to Cloudflare D1: ${String(err)}`)
+    } finally {
+      setIsSavingShop(false)
+    }
+  }
+
+  const handleFixFirewall = async () => {
+    setIsFixingFirewall(true)
+    setFirewallStatus('')
+    try {
+      const res = await invoke<string>('fix_windows_firewall')
+      setFirewallStatus(res)
+      const ok = await invoke<boolean>('check_firewall_status')
+      setFirewallOk(ok)
+    } catch (err: unknown) {
+      setFirewallStatus(`Error: ${String(err)}`)
+    } finally {
+      setIsFixingFirewall(false)
+    }
+  }
+
+  const serverIp = (() => {
+    try {
+      if (!serverUrl) return ''
+      const match = serverUrl.match(/:\/\/([^:/]+)/)
+      return match ? match[1] : ''
+    } catch {
+      return ''
+    }
+  })()
+
+  const activeIp = (selectedIp && localIps.includes(selectedIp))
+    ? selectedIp
+    : (localIps.find(ip => ip !== '127.0.0.1') || serverIp || localIps[0] || '127.0.0.1')
+
+  const localPortalUrl = useHostnameQr && hostnameUrl
+    ? hostnameUrl
+    : (activeIp !== '127.0.0.1' ? `http://${activeIp}:${activePort}/portal` : (serverUrl ? `${serverUrl.replace(/\/$/, '')}/portal` : `http://localhost:${activePort}/portal`))
+
+  const cleanShop = (shopId || 'my_shop').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
+  const permanentCustomerUrl = `${sanitizePublicUrl(publicAppUrl)}/upload?shop=${cleanShop}`
+
+  const handleCopyLink = () => {
+    navigator.clipboard.writeText(permanentCustomerUrl)
+    setCopiedLink(true)
+    setTimeout(() => setCopiedLink(false), 2200)
+  }
+
+  const handleCopyLocalLink = () => {
+    navigator.clipboard.writeText(localPortalUrl)
+    setCopiedLocalLink(true)
+    setTimeout(() => setCopiedLocalLink(false), 2200)
+  }
+
+  const handleCopyIpp = () => {
+    navigator.clipboard.writeText(wirelessIppUrl)
+    setCopiedIpp(true)
+    setTimeout(() => setCopiedIpp(false), 2200)
+  }
+
+  const handlePrintLocalQrCard = () => {
+    setPrintStandeeType('wifi')
+    setTimeout(() => {
+      window.print()
+    }, 150)
+  }
+
+  const handlePrintPermanentQrCard = () => {
+    setPrintStandeeType('cloud')
+    setTimeout(() => {
+      window.print()
+    }, 150)
+  }
+
+  const maybeAutoPrint = (job: PrintJob) => {
+    if (isSpoolerPausedRef.current) return
+    const isWeb = job.channel === 'web'
+    const allowed = isWeb ? autoPrintWebRef.current : autoPrintWifiRef.current
+    if (!allowed) return
+    if (job.bytes <= 0 || job.status !== 'pending') return
+    if (inFlight.current.has(job.id)) return
+    const printer = getJobPrinter(job.color_mode)
+    if (!printer) return
+    inFlight.current.add(job.id)
+    invoke('print_file', {
+      jobId: Number(job.id),
+      printer,
+      copiesOverride: job.copies,
+      duplex: job.duplex,
+      pageRange: job.page_range,
+      rotation: job.rotation,
+      colorOverride: job.color_mode,
+      keepFile: true,
+    })
+      .catch((e: unknown) => console.error('Auto print failed:', e))
+      .finally(() => inFlight.current.delete(job.id))
+  }
+
+  const upsertJob = (job: PrintJob) => {
+    // Cloud jobs are tracked via Cloudflare state in handleAcceptCloudJob;
+    // ignore local Tauri job_updated echoes so each cloud print shows only once.
+    if (job.channel === 'cloud') return
+    const enriched: PrintJob = {
+      ...job,
+      token: job.token || generatePickupToken(job.id),
+      copies: job.copies || 1,
+      duplex: job.duplex || 'simplex',
+      rotation: job.rotation || 0,
+      payment_status: job.payment_status || 'unpaid',
+      created_at: job.created_at || new Date().toISOString(),
+    }
+    setJobs(prev => {
+      const exists = prev.some(j => j.id === enriched.id)
+      if (!exists && enriched.status === 'pending') {
+        playDoorbellChime(chimeMutedRef.current)
+      }
+      return exists
+        ? prev.map(j =>
+            j.id === enriched.id
+              ? {
+                  ...enriched,
+                  copies: j.copies ?? enriched.copies,
+                  duplex: j.duplex ?? enriched.duplex,
+                  page_range: j.page_range ?? enriched.page_range,
+                  rotation: j.rotation ?? enriched.rotation,
+                  color_mode: j.color_mode ?? enriched.color_mode,
+                  custom_price: j.custom_price,
+                  payment_status: j.payment_status ?? enriched.payment_status,
+                }
+              : j
+          )
+        : [enriched, ...prev]
+    })
+    maybeAutoPrint(enriched)
+  }
+
+  // Listen for local IPP & Web Print events (Desktop only)
+  useEffect(() => {
+    if (!hasTauriRuntime()) return
+    const unlisteners: UnlistenFn[] = []
+    let cancelled = false
+
+    const register = (event: string) => {
+      listen<PrintJob>(event, e => {
+        if (cancelled) return
+        upsertJob(e.payload)
+      })
+        .then(fn => {
+          if (cancelled) fn()
+          else unlisteners.push(fn)
+        })
+        .catch(err => console.error(`Failed to listen to ${event}:`, err))
+    }
+
+    register('new-print-job')
+    register('job_updated')
+
+    return () => {
+      cancelled = true
+      unlisteners.forEach(fn => fn())
+    }
+  }, [])
+
+  // Poll server status & printer list (Desktop only)
+  const refreshStatus = async () => {
+    if (!hasTauriRuntime()) return
+    try {
+      let running = false
+      let url = ''
+      let error = ''
+      try {
+        const bs = await invoke<{ broadcasting?: boolean; running?: boolean; url?: string; last_error?: string; error?: string }>('get_broadcast_status')
+        running = bs.broadcasting ?? bs.running ?? false
+        url = bs.url || ''
+        error = bs.last_error || bs.error || ''
+      } catch {
+        const s = await invoke<{ running?: boolean; broadcasting?: boolean; url?: string; error?: string; last_error?: string }>('get_server_status')
+        running = s.running ?? s.broadcasting ?? false
+        url = s.url || ''
+        error = s.error || s.last_error || ''
+      }
+      setIsBroadcasting(running)
+      setServerUrl(url)
+      setBroadcastError(error)
+    } catch (e) {
+      console.error('Failed to get server status:', e)
+    }
+  }
+
+  const refreshPrinters = async () => {
+    if (!hasTauriRuntime()) {
+      setIsFetchingPrinters(false)
+      return
+    }
+    setIsFetchingPrinters(true)
+    try {
+      let list: PrinterInfo[] = []
+      try {
+        list = await invoke<PrinterInfo[]>('get_printers')
+      } catch {
+        list = await invoke<PrinterInfo[]>('get_available_printers')
+      }
+      setAvailablePrinters(list)
+
+      const usable = list.filter(p => !p.isSelf)
+      if (usable.length > 0) {
+        const isVirtual = (name: string) => /pdf|onenote|fax|xps/i.test(name)
+        const physical = usable.filter(p => !isVirtual(p.name))
+
+        if (!selectedBwPrinter || !usable.some(p => p.name === selectedBwPrinter) || isVirtual(selectedBwPrinter)) {
+          const hpLaserJet = usable.find(p => /laserjet/i.test(p.name))
+          const defaultBw = hpLaserJet?.name
+            || physical.find(p => p.online)?.name
+            || physical[0]?.name
+            || usable.find(p => p.online)?.name
+            || usable[0].name
+          setSelectedBwPrinter(defaultBw)
+        }
+        if (!selectedColorPrinter || !usable.some(p => p.name === selectedColorPrinter)) {
+          const colorPrn = physical.find(p => /epson|canon|color|inktank/i.test(p.name))
+          if (colorPrn) {
+            setSelectedColorPrinter(colorPrn.name)
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Failed to load printers:', e)
+    } finally {
+      setIsFetchingPrinters(false)
+    }
+  }
+
+  const refreshAll = async () => {
+    if (!hasTauriRuntime()) {
+      setIsRefreshing(false)
+      return
+    }
+    setIsRefreshing(true)
+    await Promise.all([refreshStatus(), refreshPrinters()])
+    // Auto-restore local wireless IPP & mDNS broadcasting if stopped
+    try {
+      const net = await invoke<{ running?: boolean; port?: number }>('get_network_status').catch(() => null)
+      if (net && !net.running) {
+        await invoke('toggle_broadcast', { enable: true })
+        await refreshStatus()
+      }
+    } catch {}
+    setIsRefreshing(false)
+  }
+
+  useEffect(() => {
+    refreshAll()
+    const interval = setInterval(refreshStatus, 4000)
+    return () => clearInterval(interval)
+  }, [])
+
+  const toggleBroadcast = async () => {
+    try {
+      const next = !isBroadcasting
+      await invoke('toggle_broadcast', { enable: next })
+      await refreshStatus()
+    } catch (e: unknown) {
+      console.error('Failed to toggle broadcast:', e)
+      setBroadcastError(String(e))
+    }
+  }
+
+  const toggleTheme = () => {
+    setTheme(t => (t === 'light' ? 'dark' : 'light'))
+  }
+
+  const savePrinterName = async () => {
+    if (!deviceName.trim()) return
+    setIsSavingName(true)
+    try {
+      await invoke('update_printer_name', { name: deviceName.trim() })
+    } catch (e) {
+      console.error('Failed to update printer name:', e)
+    } finally {
+      setIsSavingName(false)
+    }
+  }
+
+  const handleOpenFile = async (filePath?: string) => {
+    if (!filePath) return
+    try {
+      await openPath(filePath)
+    } catch (err) {
+      console.error('Failed to open file:', err)
+    }
+  }
+
+  // Update inline job controls (copies, duplex, page_range, rotation, payment_status, color_mode)
+  const updateJobField = (jobId: number | string, patch: Partial<PrintJob>) => {
+    setJobs(prev => prev.map(j => (j.id === jobId ? { ...j, ...patch } : j)))
+  }
+
+  // Move urgent job to top of queue
+  const handleMoveJobToTop = (jobId: number | string) => {
+    setJobs(prev => {
+      const target = prev.find(j => j.id === jobId)
+      if (!target) return prev
+      return [target, ...prev.filter(j => j.id !== jobId)]
+    })
+  }
+
+  // Handle Walk-in Drag & Drop or USB file upload directly into counter queue
+  const handleWalkInFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return
+    for (let i = 0; i < fileList.length; i++) {
+      const file = fileList[i]
+      try {
+        const buffer = await file.arrayBuffer()
+        const bytes = Array.from(new Uint8Array(buffer))
+        const isPdf = file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf'
+        const isPng = file.name.toLowerCase().endsWith('.png') || file.type === 'image/png'
+        const contentType = isPdf ? 'application/pdf' : (isPng ? 'image/png' : 'image/jpeg')
+        const objectUrl = URL.createObjectURL(file)
+
+        let pageCount = 1
+        if (isPdf) {
+          try {
+            const txt = new TextDecoder('latin1').decode(buffer)
+            const matches = txt.match(/\/Type\s*\/Page\b(?!s)/g)
+            if (matches && matches.length > 0) pageCount = matches.length
+          } catch {}
+        }
+
+        let localJobId: number = Date.now() + i
+        if (hasTauriRuntime()) {
+          localJobId = await invoke<number>('submit_cloud_job', {
+            customer: 'Walk-in Counter',
+            filename: file.name,
+            data: bytes,
+            contentType,
+            copies: 1,
+            colorMode: 'bw',
+          })
+        }
+
+        setJobs(prev => {
+          const existingIdx = prev.findIndex(j => Number(j.id) === localJobId || j.local_job_id === localJobId)
+          if (existingIdx !== -1) {
+            return prev.map((j, idx) => (idx === existingIdx ? { ...j, file_url: objectUrl, pages: pageCount } : j))
+          }
+          const newJob: PrintJob = {
+            id: localJobId,
+            local_job_id: hasTauriRuntime() ? localJobId : undefined,
+            token: generatePickupToken(localJobId),
+            name: file.name,
+            device: 'Counter USB / Walk-in',
+            user: 'Walk-in Customer',
+            pages: pageCount,
+            bytes: bytes.length,
+            format: isPdf ? 'pdf' : 'jpg',
+            status: 'pending',
+            message: 'Ready at counter',
+            printer: '',
+            file_url: objectUrl,
+            channel: 'walkin',
+            customer: 'Walk-in',
+            color_mode: 'bw',
+            copies: 1,
+            duplex: 'simplex',
+            rotation: 0,
+            page_range: '',
+            payment_status: 'unpaid',
+            created_at: new Date().toISOString(),
+          }
+          return [newJob, ...prev]
+        })
+      } catch (err) {
+        console.error('Walk-in drop error:', err)
+      }
+    }
+  }
+
+  // Print 80mm Thermal / Slip Receipt
+  const handlePrintReceipt = (job: PrintJob) => {
+    const cost = calculateJobCost(job, pricing)
+    const token = job.token || generatePickupToken(job.id)
+    const w = window.open('', '_blank', 'width=340,height=500')
+    if (!w) return
+    w.document.write(`
+      <html>
+      <head>
+        <title>Receipt #${token}</title>
+        <style>
+          body { font-family: monospace; width: 280px; margin: 0 auto; padding: 12px; color: #111; font-size: 12px; }
+          .center { text-align: center; }
+          .bold { font-weight: bold; }
+          .line { border-top: 1px dashed #333; margin: 8px 0; }
+          .row { display: flex; justify-content: space-between; margin: 4px 0; }
+        </style>
+      </head>
+      <body>
+        <div class="center bold" style="font-size: 15px;">${shopName || 'AuraPrint Studio'}</div>
+        <div class="center" style="font-size: 11px;">Pickup Token: #${token}</div>
+        <div class="line"></div>
+        <div class="row"><span>Date:</span><span>${new Date().toLocaleString()}</span></div>
+        <div class="row"><span>Customer:</span><span>${job.customer || job.user || 'Walk-in'}</span></div>
+        <div class="row"><span>File:</span><span>${job.name.slice(0, 22)}</span></div>
+        <div class="line"></div>
+        <div class="row"><span>Pages x Copies:</span><span>${job.pages || 1} x ${job.copies || 1}</span></div>
+        <div class="row"><span>Mode:</span><span>${job.color_mode === 'color' ? 'Color' : 'B&W'} (${job.duplex === 'duplexlong' || job.duplex === 'duplexshort' ? 'Duplex' : '1-Side'})</span></div>
+        <div class="line"></div>
+        <div class="row bold" style="font-size: 14px;"><span>TOTAL:</span><span>${pricing.currency}${cost.toFixed(2)}</span></div>
+        <div class="row"><span>Payment:</span><span>${(job.payment_status || 'unpaid').replace('_', ' ').toUpperCase()}</span></div>
+        <div class="line"></div>
+        <div class="center" style="font-size: 10px; margin-top: 10px;">Thank you for printing with AuraPrint!</div>
+        <script>window.onload = function(){ window.print(); setTimeout(function(){ window.close(); }, 300); }</script>
+      </body>
+      </html>
+    `)
+    w.document.close()
+  }
+
+  // Export Daily Accounting CSV
+  const handleExportCsv = () => {
+    const headers = ['Timestamp', 'Token', 'Customer', 'File', 'Channel', 'Pages', 'Copies', 'Color', 'Duplex', 'Status', 'Payment', 'Amount']
+    const rows = jobs.map(j => [
+      j.created_at || new Date().toISOString(),
+      j.token || generatePickupToken(j.id),
+      (j.customer || j.user || 'Walk-in').replace(/,/g, ' '),
+      j.name.replace(/,/g, ' '),
+      j.channel || 'wifi',
+      j.pages || 1,
+      j.copies || 1,
+      j.color_mode || 'bw',
+      j.duplex || 'simplex',
+      j.status,
+      j.payment_status || 'unpaid',
+      calculateJobCost(j, pricing).toFixed(2),
+    ])
+    const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `auraprint_report_${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  // Accept and print a local job with inline overrides
+  const handleAcceptLocalJob = async (job: PrintJob) => {
+    if (!hasTauriRuntime()) {
+      const isPdf = job.format === 'pdf' || job.name.toLowerCase().endsWith('.pdf')
+      const url = jobBlobCacheRef.current.get(job.id) || job.file_url || ''
+      if (url) {
+        triggerBrowserPrint(url, isPdf)
+      }
+      setJobs(prev =>
+        prev.map(j => (j.id === job.id ? { ...j, status: 'completed', message: 'Sent to Browser Print' } : j))
+      )
+      return
+    }
+    const printer = getJobPrinter(job.color_mode)
+    if (!printer) {
+      alert('Please select a printer in Dual Printer Assignment first.')
+      return
+    }
+    inFlight.current.add(job.id)
+    const targetId = job.local_job_id || Number(job.id)
+    try {
+      await invoke('print_file', {
+        jobId: targetId,
+        printer,
+        copiesOverride: job.copies || 1,
+        duplex: job.duplex || 'simplex',
+        pageRange: job.page_range || undefined,
+        rotation: job.rotation || 0,
+        colorOverride: job.color_mode || 'bw',
+        keepFile: true,
+      })
+      setJobs(prev =>
+        prev.map(j => (j.id === job.id ? { ...j, status: 'completed', message: `Printed on ${printer}` } : j))
+      )
+    } catch (e) {
+      console.error('Print failed', e)
+      setJobs(prev =>
+        prev.map(j => (j.id === job.id ? { ...j, status: 'error', message: `Print failed: ${String(e)}` } : j))
+      )
+    } finally {
+      inFlight.current.delete(job.id)
+    }
+  }
+
+  // One-click Reprint (Jam protection)
+  const handleReprintJob = async (job: PrintJob) => {
+    if (!hasTauriRuntime()) {
+      const isPdf = job.format === 'pdf' || job.name.toLowerCase().endsWith('.pdf')
+      try {
+        const url = await cacheJobBlobUrl(job)
+        triggerBrowserPrint(url, isPdf)
+        setJobs(prev =>
+          prev.map(j => (j.id === job.id ? { ...j, file_url: url, status: 'completed', message: 'Reprinted via Browser' } : j))
+        )
+      } catch (err) {
+        alert(err instanceof Error ? err.message : 'File is no longer available for reprint.')
+      }
+      return
+    }
+    const printer = getJobPrinter(job.color_mode)
+    if (!printer) {
+      alert('Please select a printer first.')
+      return
+    }
+    const targetId = job.local_job_id || (typeof job.id === 'number' ? job.id : Number(job.id))
+    if (!targetId || Number.isNaN(targetId)) {
+      if (job.channel === 'cloud' && job.cloud_job_id) {
+        await handleAcceptCloudJob(job)
+        return
+      }
+      alert('Cached file no longer available for reprint.')
+      return
+    }
+    inFlight.current.add(job.id)
+    setJobs(prev =>
+      prev.map(j => (j.id === job.id ? { ...j, status: 'printing', message: `Reprinting on ${printer}…` } : j))
+    )
+    try {
+      await invoke('print_file', {
+        jobId: targetId,
+        printer,
+        copiesOverride: job.copies || 1,
+        duplex: job.duplex || 'simplex',
+        pageRange: job.page_range || undefined,
+        rotation: job.rotation || 0,
+        colorOverride: job.color_mode || 'bw',
+        keepFile: true,
+      })
+      setJobs(prev =>
+        prev.map(j => (j.id === job.id ? { ...j, status: 'completed', message: `Reprinted on ${printer}` } : j))
+      )
+    } catch (e) {
+      console.error('Reprint failed', e)
+      setJobs(prev =>
+        prev.map(j => (j.id === job.id ? { ...j, status: 'error', message: `Reprint failed: ${String(e)}` } : j))
+      )
+    } finally {
+      inFlight.current.delete(job.id)
+    }
+  }
+
+  // Accept and print a Cloud job (Download from Cloudflare R2 -> Cache Blob -> Spool to Printer -> Auto-Delete R2)
+  const handleAcceptCloudJob = async (job: PrintJob) => {
+    if (!job.cloud_job_id) return
+    if (!hasTauriRuntime()) {
+      const isPdf = job.format === 'pdf' || job.name.toLowerCase().endsWith('.pdf')
+      let cachedUrl = jobBlobCacheRef.current.get(job.id) || ''
+      try {
+        cachedUrl = await cacheJobBlobUrl(job)
+        triggerBrowserPrint(cachedUrl, isPdf)
+      } catch (err) {
+        alert(err instanceof Error ? err.message : 'Unable to load document for printing')
+        return
+      }
+      await auraApi.updateJobStatus(job.cloud_job_id, 'printed').catch(() => {})
+      setJobs(prev =>
+        prev.map(j =>
+          j.id === job.id
+            ? { ...j, file_url: cachedUrl, status: 'completed', message: 'Sent to Browser Print' }
+            : j
+        )
+      )
+      return
+    }
+    const targetPrinter = getJobPrinter(job.color_mode)
+    if (!targetPrinter) {
+      alert('Please select a printer in Dual Printer Assignment first.')
+      return
+    }
+
+    if (inFlight.current.has(job.id)) return
+    inFlight.current.add(job.id)
+
+    // Update status locally to printing
+    setJobs(prev =>
+      prev.map(j => (j.id === job.id ? { ...j, status: 'printing', message: `Printing on ${targetPrinter}…` } : j))
+    )
+
+    try {
+      let localJobId = job.local_job_id
+      if (!localJobId) {
+        // 1. Download file bytes directly from Cloudflare R2
+        const uint8 = await auraApi.downloadJobBytes(job.cloud_job_id)
+        const bytes = Array.from(uint8)
+
+        // 2. Submit to local print queue (calculates real PDF page count in Rust)
+        const isPdf = job.name.toLowerCase().endsWith('.pdf') || (job.file_url && job.file_url.toLowerCase().includes('.pdf'))
+        const isPng = job.name.toLowerCase().endsWith('.png') || (job.file_url && job.file_url.toLowerCase().includes('.png'))
+        const contentType = isPdf ? 'application/pdf' : (isPng ? 'image/png' : 'image/jpeg')
+
+        const metaStr = job.customer || job.user || ''
+        const copiesMatch = metaStr.match(/(\d+)\s+Cop(?:y|ies)/i)
+        const paperMatch = metaStr.match(/\b(A4|Legal|4x6)\b/i)
+        const orientMatch = metaStr.match(/\((portrait|landscape)\)/i)
+
+        localJobId = await invoke<number>('submit_cloud_job', {
+          customer: job.customer || job.user,
+          filename: job.name,
+          data: bytes,
+          contentType,
+          copies: job.copies || (copiesMatch ? Number(copiesMatch[1]) : 1),
+          colorMode: job.color_mode || 'bw',
+          paperSize: paperMatch ? paperMatch[1] : undefined,
+          orientation: orientMatch ? orientMatch[1].toLowerCase() : undefined,
+        })
+      }
+
+      // 3. Print the document with inline overrides (duplex, pageRange, rotation, keepFile: true for jam protection)
+      await invoke('print_file', {
+        jobId: localJobId,
+        printer: targetPrinter,
+        copiesOverride: job.copies || 1,
+        duplex: job.duplex || 'simplex',
+        pageRange: job.page_range || undefined,
+        rotation: job.rotation || 0,
+        colorOverride: job.color_mode || 'bw',
+        keepFile: true,
+      })
+
+      // 4. Update status in Cloudflare D1 & AUTO-DELETE file from R2
+      await auraApi.updateJobStatus(job.cloud_job_id, 'printed').catch(() => {})
+
+      setJobs(prev =>
+        prev.map(j =>
+          j.id === job.id
+            ? { ...j, local_job_id: localJobId, status: 'completed', message: `Printed on ${targetPrinter}` }
+            : j
+        )
+      )
+    } catch (err: unknown) {
+      console.error('Cloud print execution failed:', err)
+      setJobs(prev =>
+        prev.map(j => (j.id === job.id ? { ...j, status: 'error', message: `Print failed: ${String(err)}` } : j))
+      )
+    } finally {
+      inFlight.current.delete(job.id)
+    }
+  }
+
+  // Reject a job
+  const handleRejectJob = async (job: PrintJob) => {
+    if (job.channel === 'cloud') {
+      if (job.cloud_job_id) {
+        try {
+          // Cloudflare D1 update + R2 auto-delete
+          await auraApi.updateJobStatus(job.cloud_job_id, 'rejected')
+        } catch (e) {
+          console.warn('Reject error:', e)
+        }
+      }
+      setJobs(prev => prev.map(j => (j.id === job.id ? { ...j, status: 'canceled', message: 'Rejected' } : j)))
+    } else {
+      invoke('cancel_job', { jobId: Number(job.id) }).catch(e => console.error('Cancel failed', e))
+    }
+  }
+
+  const handleCheckForUpdates = async () => {
+    setUpdateStatus('checking')
+    setUpdateError('')
+    try {
+      const res = await fetch('https://api.github.com/repos/sayasurya/AURA-PRINT/releases?per_page=10', {
+        headers: { Accept: 'application/vnd.github+json' },
+      })
+      if (!res.ok) throw new Error(`GitHub API error (${res.status})`)
+      const releases = (await res.json()) as Array<{
+        tag_name?: string
+        name?: string
+        published_at?: string
+        html_url?: string
+        draft?: boolean
+        assets?: Array<{ name: string; browser_download_url: string }>
+      }>
+      const published = (Array.isArray(releases) ? releases : []).filter(r => !r.draft)
+
+      if (published.length === 0) {
+        const tagRes = await fetch('https://api.github.com/repos/sayasurya/AURA-PRINT/tags')
+        if (!tagRes.ok) throw new Error('Could not check releases')
+        const tags = (await tagRes.json()) as Array<{ name: string }>
+        if (!tags || tags.length === 0) {
+          setLatestRelease({ tag: `v${APP_VERSION}`, url: 'https://github.com/sayasurya/AURA-PRINT/releases' })
+          setReleaseHistory([])
+          setUpdateStatus('up-to-date')
+          return
+        }
+        const latestTag = tags[0].name
+        const cleanLatest = latestTag.replace(/^v/i, '')
+        setLatestRelease({ tag: latestTag, url: 'https://github.com/sayasurya/AURA-PRINT/releases' })
+        setReleaseHistory(tags.slice(0, 8).map(t => ({ tag: t.name, url: `https://github.com/sayasurya/AURA-PRINT/releases/tag/${encodeURIComponent(t.name)}` })))
+        setUpdateStatus(cleanLatest !== APP_VERSION ? 'available' : 'up-to-date')
+        return
+      }
+
+      const mapped = published.map(r => {
+        const assets = Array.isArray(r.assets) ? r.assets : []
+        const winAsset = assets.find(a => /\.(exe|msi)$/i.test(a.name))
+        const macAsset = assets.find(a => /\.(dmg|app\.tar\.gz)$/i.test(a.name))
+        return {
+          tag: String(r.tag_name || `v${APP_VERSION}`),
+          name: r.name ? String(r.name) : undefined,
+          publishedAt: r.published_at ? new Date(r.published_at).toLocaleDateString() : undefined,
+          url: String(r.html_url || 'https://github.com/sayasurya/AURA-PRINT/releases'),
+          windowsUrl: winAsset?.browser_download_url,
+          macUrl: macAsset?.browser_download_url,
+        }
+      })
+
+      const latest = mapped[0]
+      setLatestRelease({ tag: latest.tag, url: latest.url, name: latest.name })
+      setReleaseHistory(mapped)
+
+      const cleanLatest = latest.tag.replace(/^v/i, '')
+      const parseVer = (v: string) => v.split('.').map(n => parseInt(n, 10) || 0)
+      const [lMaj, lMin, lPat] = parseVer(cleanLatest)
+      const [cMaj, cMin, cPat] = parseVer(APP_VERSION)
+      const isNewer = lMaj > cMaj || (lMaj === cMaj && lMin > cMin) || (lMaj === cMaj && lMin === cMin && lPat > cPat)
+
+      setUpdateStatus(isNewer ? 'available' : 'up-to-date')
+    } catch (err: unknown) {
+      setUpdateStatus('error')
+      setUpdateError(err instanceof Error ? err.message : 'Failed to check updates')
+    }
+  }
+
+  // Reject all pending jobs and immediately clean up Cloudflare R2 files
+  const handleRejectAllPending = async () => {
+    const pendingList = jobs.filter(j => j.status === 'pending')
+    if (pendingList.length === 0 || isRejectingAll) return
+    setIsRejectingAll(true)
+    try {
+      const cloudJobs = pendingList.filter(j => j.channel === 'cloud' && j.cloud_job_id)
+      if (cloudJobs.length > 0) {
+        await auraApi.rejectAllPending(shopId)
+      }
+
+      const localJobs = pendingList.filter(j => j.channel !== 'cloud')
+      for (const lj of localJobs) {
+        await invoke('cancel_job', { jobId: Number(lj.id) }).catch(() => {})
+      }
+
+      const rejectedIds = new Set(pendingList.map(j => j.id))
+      setJobs(prev =>
+        prev.map(j => (rejectedIds.has(j.id) ? { ...j, status: 'canceled', message: 'Rejected (Bulk)' } : j))
+      )
+    } catch (err) {
+      console.error('Reject All error:', err)
+    } finally {
+      setIsRejectingAll(false)
+    }
+  }
+
+  const selectRelayHost = async (chosen: string) => {
+    if (isSavingRelay) return
+    setIsSavingRelay(true)
+    setRelayResult(null)
+    try {
+      const next = await invoke<RelayStatus>('set_relay_host', { host: chosen })
+      setRelayStatus(next)
+      setRelayHost(next.host)
+      setRelayWarning(next.warning)
+      setRelayResult({
+        ok: true,
+        message: chosen ? `Relay forwarding enabled to ${chosen}` : 'Relay forwarding disabled.',
+      })
+    } catch (err: unknown) {
+      setRelayResult({ ok: false, message: String(err) })
+    } finally {
+      setIsSavingRelay(false)
+    }
+  }
+
+  const usablePrinters = availablePrinters.filter(p => !p.isSelf)
+  const pendingJobs = jobs.filter(j => j.status === 'pending')
+  const pendingCloudJobs = pendingJobs.filter(j => j.channel === 'cloud')
+  const pendingLocalJobs = pendingJobs.filter(j => j.channel !== 'cloud')
+
+  const filteredJobs = jobs.filter(j => {
+    if (queueFilter === 'cloud' && j.channel !== 'cloud') return false
+    if (queueFilter === 'wifi' && j.channel === 'cloud') return false
+    if (queueFilter === 'completed' && j.status !== 'completed') return false
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase().trim()
+      const token = (j.token || generatePickupToken(j.id)).toLowerCase()
+      const cust = (j.customer || j.user || '').toLowerCase()
+      const fname = (j.name || '').toLowerCase()
+      if (!token.includes(q) && !cust.includes(q) && !fname.includes(q)) return false
+    }
+    return true
+  })
+
+  const dailyCashStats = useMemo(() => {
+    let total = 0
+    let cash = 0
+    let upi = 0
+    let unpaid = 0
+    let completedCount = 0
+    for (const j of jobs) {
+      if (j.status === 'canceled') continue
+      const cost = calculateJobCost(j, pricing)
+      if (j.status === 'completed') completedCount++
+      total += cost
+      if (j.payment_status === 'paid_cash') cash += cost
+      else if (j.payment_status === 'paid_upi') upi += cost
+      else if (j.payment_status !== 'khata') unpaid += cost
+    }
+    return { total, cash, upi, unpaid, completedCount }
+  }, [jobs, pricing])
+
+  const handleOpenSettings = () => {
+    if (ownerPin && isStaffLocked) {
+      setPinInput('')
+      setPinError('')
+      setShowPinPrompt(true)
+      return
+    }
+    setShowSettings(true)
+  }
+
+  const handleUnlockWithPin = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (pinInput.trim() === ownerPin) {
+      setIsStaffLocked(false)
+      setShowPinPrompt(false)
+      setShowSettings(true)
+    } else {
+      setPinError('Incorrect Owner PIN')
+    }
+  }
+
+  const wirelessIppUrl = `ipp://${activeIp}:${activePort}/ipp/print`
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center">
+        <LogoLoader
+          size={160}
+          label="Loading AuraPrint…"
+          labelClassName="text-xs font-semibold text-muted-foreground uppercase tracking-wider"
+        />
+      </div>
+    )
+  }
+
+  if (!authSession) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-2xl border border-border bg-card p-6 sm:p-8 shadow-xl space-y-6">
+          <div className="flex flex-col items-center text-center space-y-3">
+            <img src="/logo.png" alt="AuraPrint" className="w-14 h-14 rounded-2xl shadow-sm object-contain bg-white p-1" />
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight">AuraPrint Shop Portal</h1>
+              <p className="text-sm text-muted-foreground mt-1">
+                Sign in with your Google account to access your shop&apos;s print queue.
+              </p>
+            </div>
+          </div>
+
+          {authError && (
+            <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <Button
+            type="button"
+            onClick={handleGoogleLogin}
+            disabled={authBusy}
+            className="w-full h-11 font-semibold gap-2.5 text-sm shadow-sm"
+          >
+            {authBusy ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Waiting for Google Sign-In…
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="w-4 h-4" />
+                Continue with Google
+              </>
+            )}
+          </Button>
+
+          <p className="text-[11px] text-center text-muted-foreground leading-relaxed">
+            Each shopkeeper is strictly isolated to their own registered Shop ID row. Only jobs uploaded to your shop appear here.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (needsShopSetup) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center p-4">
+        <form
+          onSubmit={handleOnboardingSubmit}
+          className="w-full max-w-md rounded-2xl border border-border bg-card p-6 sm:p-8 shadow-xl space-y-5"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h1 className="text-xl font-bold tracking-tight">Register Your Print Shop</h1>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Signed in as <span className="font-medium text-foreground">{authSession.user?.email}</span>
+              </p>
+            </div>
+            <Button type="button" variant="ghost" size="sm" onClick={handleSignOut} className="text-xs gap-1">
+              <LogOut className="w-3.5 h-3.5" /> Sign Out
+            </Button>
+          </div>
+
+          {onboardingError && (
+            <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+              {onboardingError}
+            </div>
+          )}
+
+          <div className="space-y-3">
+            <div>
+              <label className="text-xs font-semibold block mb-1">Shop Name</label>
+              <Input
+                value={shopName}
+                onChange={e => setShopName(e.target.value)}
+                placeholder="e.g. Sri Sai Xerox & Prints"
+                required
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold block mb-1">Unique Shop ID</label>
+              <Input
+                value={shopId}
+                onChange={e => setShopId(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))}
+                placeholder="e.g. sri_sai_01"
+                required
+              />
+              <p className="text-[11px] text-muted-foreground mt-1">
+                3–40 chars (lowercase letters, numbers, underscores). Permanently bound to your Google email.
+              </p>
+            </div>
+            <div>
+              <label className="text-xs font-semibold block mb-1">Owner / Counter Name</label>
+              <Input
+                value={ownerName}
+                onChange={e => setOwnerName(e.target.value)}
+                placeholder="e.g. Surya"
+              />
+            </div>
+          </div>
+
+          <Button type="submit" disabled={isSavingShop} className="w-full h-11 font-semibold">
+            {isSavingShop ? (
+              <>
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                Saving Shop…
+              </>
+            ) : (
+              'Create Shop & Open Dashboard'
+            )}
+          </Button>
+        </form>
+      </div>
+    )
+  }
+
+
+
+  return (
+    <>
+    <div id="app-main-ui" className="min-h-screen bg-background text-foreground flex flex-col font-sans transition-colors duration-200">
+      {/* Header */}
+      <header className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-border bg-card/80 backdrop-blur-md sticky top-0 z-30">
+        <div className="flex items-center gap-2.5 sm:gap-3">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setSidebarOpen(o => !o)}
+            title={sidebarOpen ? 'Hide side menu' : 'Show side menu'}
+            aria-label={sidebarOpen ? 'Hide side menu' : 'Show side menu'}
+            className="h-9 w-9 shrink-0"
+          >
+            {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
+          </Button>
+          <img src="/logo.png" alt="AuraPrint" className="w-9 h-9 rounded-xl shadow-sm object-contain bg-white p-0.5 shrink-0" />
+          <div className="flex flex-col">
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg font-bold tracking-tight">AuraPrint</h1>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-500/15 text-indigo-500 dark:text-indigo-400 border border-indigo-500/30 uppercase tracking-wider">
+                BETA
+              </span>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                Online
+              </span>
+            </div>
+            {shopName ? (
+              <div className="text-xs text-muted-foreground truncate max-w-[340px] text-left flex items-center gap-1.5 mt-0.5">
+                <span>{shopName} {ownerName ? `(${ownerName})` : ''}</span>
+                {shopLocked && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-mono bg-muted px-1.5 py-0.5 rounded text-muted-foreground" title="Permanent Shop ID Locked">
+                    <Lock className="w-2.5 h-2.5" /> {shopId}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowShopModal(true)}
+                className="text-xs font-semibold text-amber-500 hover:text-amber-400 flex items-center gap-1 mt-0.5 animate-pulse text-left"
+              >
+                ⚠️ Click here to set your Shop Name &amp; Shop ID
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant={isSpoolerPaused ? 'destructive' : 'outline'}
+            size="sm"
+            onClick={() => setIsSpoolerPaused(p => !p)}
+            title={isSpoolerPaused ? 'Resume Auto-Print Spooler' : 'Pause Auto-Print Spooler'}
+            className="h-9 text-xs gap-1.5 font-semibold shadow-sm"
+          >
+            {isSpoolerPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+            <span className="hidden md:inline">{isSpoolerPaused ? 'Paused' : 'Active'}</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setChimeMuted(m => !m)}
+            title={chimeMuted ? 'Unmute Job Chime' : 'Mute Job Chime'}
+            className="h-9 w-9"
+          >
+            {chimeMuted ? <VolumeX className="w-4 h-4 text-muted-foreground" /> : <Volume2 className="w-4 h-4 text-brand-teal" />}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={refreshAll}
+            disabled={isRefreshing}
+            title="Refresh printers"
+            aria-label="Refresh printers"
+            className="h-9 w-9"
+          >
+            <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={toggleTheme} className="h-9 w-9" title="Toggle Theme">
+            {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setShowHelpModal(true)}
+            className="gap-1.5 h-9 font-medium shadow-sm"
+            title="Help & Support"
+          >
+            <HelpCircle className="w-4 h-4 text-sky-500" />
+            <span className="hidden sm:inline">Help</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleOpenSettings}
+            className="gap-1.5 h-9 font-medium shadow-sm"
+          >
+            {ownerPin && isStaffLocked ? <Lock className="w-3.5 h-3.5 text-amber-500" /> : <Settings className="w-4 h-4 text-primary" />}
+            <span>Settings</span>
+          </Button>
+        </div>
+      </header>
+
+      {/* WORKSPACE CONTAINER: COLLAPSIBLE SIDEBAR + FOCUSED PANEL */}
+      <div className="flex-1 flex min-h-0">
+        {/* Collapsible Left Sidebar */}
+        {sidebarOpen && (
+          <aside className="w-60 shrink-0 border-r border-border bg-card/50 flex flex-col justify-between p-3 gap-4 hidden md:flex">
+            <div className="flex flex-col gap-1">
+              <div className="px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
+                Counter Menu
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActivePanel('queue')}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                  activePanel === 'queue'
+                    ? 'bg-[#FF5722] text-white shadow-sm'
+                    : 'text-foreground hover:bg-muted/70'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <FileText className="w-4 h-4 shrink-0" />
+                  <span>Print Queue</span>
+                </span>
+                {pendingJobs.length > 0 && (
+                  <span
+                    className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                      activePanel === 'queue' ? 'bg-white text-[#FF5722]' : 'bg-amber-500/20 text-amber-500'
+                    }`}
+                  >
+                    {pendingJobs.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActivePanel('qr')}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                  activePanel === 'qr'
+                    ? 'bg-[#FF5722] text-white shadow-sm'
+                    : 'text-foreground hover:bg-muted/70'
+                }`}
+              >
+                <QrCode className="w-4 h-4 shrink-0" />
+                <span>Customer QR</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActivePanel('printers')}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                  activePanel === 'printers'
+                    ? 'bg-[#FF5722] text-white shadow-sm'
+                    : 'text-foreground hover:bg-muted/70'
+                }`}
+              >
+                <Printer className="w-4 h-4 shrink-0" />
+                <span>Printers &amp; Wi-Fi</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActivePanel('accounts')}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                  activePanel === 'accounts'
+                    ? 'bg-[#FF5722] text-white shadow-sm'
+                    : 'text-foreground hover:bg-muted/70'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <IndianRupee className="w-4 h-4 shrink-0" />
+                  <span>Daily Cash</span>
+                </span>
+                <span
+                  className={`text-xs font-mono font-bold ${
+                    activePanel === 'accounts' ? 'text-white/90' : 'text-emerald-500'
+                  }`}
+                >
+                  {pricing.currency}{dailyCashStats.total.toFixed(0)}
+                </span>
+              </button>
+            </div>
+
+            {/* Sidebar Bottom Summary */}
+            <div className="flex flex-col gap-2 pt-3 border-t border-border">
+              <div className="p-3 rounded-xl bg-muted/40 border border-border flex flex-col gap-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">B&amp;W Printer</span>
+                  <span className="font-semibold text-foreground truncate max-w-[110px]" title={selectedBwPrinter}>
+                    {selectedBwPrinter || 'Not set'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Color Printer</span>
+                  <span className="font-semibold text-foreground truncate max-w-[110px]" title={selectedColorPrinter || selectedBwPrinter}>
+                    {selectedColorPrinter || 'Same as B&W'}
+                  </span>
+                </div>
+              </div>
+
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setSettingsTab('pricing')
+                  handleOpenSettings()
+                }}
+                className="w-full justify-start gap-2 text-xs h-9"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-brand-teal" />
+                <span>Rates &amp; Owner PIN</span>
+              </Button>
+            </div>
+          </aside>
+        )}
+
+        {/* Main Focused Workspace */}
+        <main className="flex-1 min-w-0 flex flex-col">
+          {/* Compact Top Nav Strip when Sidebar is hidden or on mobile */}
+          <div className={`border-b border-border bg-muted/30 px-4 py-2 flex items-center gap-1.5 overflow-x-auto ${sidebarOpen ? 'md:hidden' : ''}`}>
+            <button
+              type="button"
+              onClick={() => setActivePanel('queue')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                activePanel === 'queue' ? 'bg-[#FF5722] text-white' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Queue</span>
+              {pendingJobs.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[10px] font-bold">{pendingJobs.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePanel('qr')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                activePanel === 'qr' ? 'bg-[#FF5722] text-white' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <QrCode className="w-3.5 h-3.5" />
+              <span>Customer QR</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePanel('printers')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                activePanel === 'printers' ? 'bg-[#FF5722] text-white' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Printers &amp; Wi-Fi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePanel('accounts')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                activePanel === 'accounts' ? 'bg-[#FF5722] text-white' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <IndianRupee className="w-3.5 h-3.5" />
+              <span>Daily Cash ({pricing.currency}{dailyCashStats.total.toFixed(0)})</span>
+            </button>
+          </div>
+
+          <div className="flex-1 max-w-4xl mx-auto w-full px-4 sm:px-6 py-5 flex flex-col gap-5">
+            {/* PANEL 1: PRINT QUEUE (DEFAULT FOCUSED VIEW) */}
+            {activePanel === 'queue' && (
+              <section
+                className={`flex flex-col gap-4 rounded-2xl transition-colors ${isDraggingFile ? 'ring-2 ring-[#FF5722] bg-[#FF5722]/5 p-2' : ''}`}
+                onDragOver={e => {
+                  e.preventDefault()
+                  setIsDraggingFile(true)
+                }}
+                onDragLeave={() => setIsDraggingFile(false)}
+                onDrop={e => {
+                  e.preventDefault()
+                  setIsDraggingFile(false)
+                  handleWalkInFiles(e.dataTransfer.files)
+                }}
+              >
+                {/* Simple Top Action Bar */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-foreground">Print Queue</h2>
+                    <p className="text-xs text-muted-foreground">
+                      Review customer files, adjust copies if needed, and click Accept &amp; Print.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <label className="cursor-pointer inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl border border-border bg-card hover:bg-muted/60 text-xs font-semibold transition-colors shadow-sm">
+                      <UploadCloud className="w-4 h-4 text-[#FF5722]" />
+                      <span>Add Walk-In File</span>
+                      <input
+                        type="file"
+                        multiple
+                        accept=".pdf,image/*"
+                        className="hidden"
+                        onChange={e => {
+                          handleWalkInFiles(e.target.files)
+                          e.target.value = ''
+                        }}
+                      />
+                    </label>
+
+                    {pendingJobs.length > 0 && (
+                      <Button
+                        size="sm"
+                        onClick={handleRejectAllPending}
+                        disabled={isRejectingAll}
+                        className="h-9 px-3.5 text-xs bg-red-600 hover:bg-red-700 text-white font-semibold gap-1.5 shadow-sm rounded-xl"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        {isRejectingAll ? 'Clearing…' : `Reject All (${pendingJobs.length})`}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Search + Filter Chips */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Input
+                      value={searchQuery}
+                      onChange={e => setSearchQuery(e.target.value)}
+                      placeholder="Search by Token #, Customer Name, or File…"
+                      className="pl-9 h-9 text-xs bg-card rounded-xl"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1 bg-muted/60 p-1 rounded-xl border border-border text-xs overflow-x-auto">
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('all')}
+                      className={`px-3 py-1.5 rounded-lg font-semibold transition-colors ${
+                        queueFilter === 'all' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      All ({jobs.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('cloud')}
+                      className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 transition-colors ${
+                        queueFilter === 'cloud' ? 'bg-[#FF5722] text-white shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      Cloud ({jobs.filter(j => j.channel === 'cloud').length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('wifi')}
+                      className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 transition-colors ${
+                        queueFilter === 'wifi' ? 'bg-sky-600 text-white shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <Wifi className="w-3.5 h-3.5" />
+                      Local ({jobs.filter(j => j.channel !== 'cloud').length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('completed')}
+                      className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 transition-colors ${
+                        queueFilter === 'completed' ? 'bg-emerald-600 text-white shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Printed ({dailyCashStats.completedCount})
+                    </button>
+                  </div>
+                </div>
+
+                {cloudApiError && (
+                  <div className="text-xs text-red-500 font-semibold flex items-center gap-2 bg-red-500/10 px-3 py-2 rounded-xl border border-red-500/20">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{cloudApiError}</span>
+                  </div>
+                )}
+
+                {filteredJobs.length === 0 ? (
+                  <div className="bg-card/50 border border-border border-dashed rounded-2xl p-12 flex flex-col items-center justify-center text-muted-foreground text-center gap-2.5">
+                    <FileText className="w-10 h-10 opacity-30" />
+                    <p className="text-sm font-semibold text-foreground">No print jobs waiting</p>
+                    <p className="text-xs max-w-sm">
+                      Customer QR uploads, Wi-Fi prints, or dragged USB files will appear here automatically.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {filteredJobs.map(job => {
+                      const targetPrinter = getJobPrinter(job.color_mode)
+                      const pickupToken = job.token || generatePickupToken(job.id)
+                      const jobCost = calculateJobCost(job, pricing)
+                      const payStatus = job.payment_status || 'unpaid'
+                      const isExpanded = Boolean(expandedJobOptions[job.id])
+
+                      const nextPaymentStatus = (): PaymentStatus => {
+                        if (payStatus === 'unpaid') return 'paid_cash'
+                        if (payStatus === 'paid_cash') return 'paid_upi'
+                        if (payStatus === 'paid_upi') return 'khata'
+                        return 'unpaid'
+                      }
+
+                      const payLabel: Record<PaymentStatus, string> = {
+                        unpaid: 'Unpaid',
+                        paid_cash: 'Paid Cash',
+                        paid_upi: 'Paid UPI',
+                        khata: 'Credit',
+                      }
+
+                      const payStyle: Record<PaymentStatus, string> = {
+                        unpaid: 'bg-amber-500/15 text-amber-500 border-amber-500/30',
+                        paid_cash: 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30',
+                        paid_upi: 'bg-brand-teal/15 text-brand-teal border-brand-teal/30',
+                        khata: 'bg-sky-500/15 text-sky-500 border-sky-500/30',
+                      }
+
+                      return (
+                        <div
+                          key={job.id}
+                          className="bg-card border border-border rounded-2xl p-4 flex flex-col gap-3 shadow-sm"
+                        >
+                          {/* Main Row: Token, File, Customer, Price & Status */}
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewJob(job)}
+                                title="Preview Document"
+                                className="w-12 h-12 rounded-xl bg-muted/70 hover:bg-muted flex flex-col items-center justify-center shrink-0 transition-colors border border-border"
+                              >
+                                <span className="text-[10px] font-mono font-bold text-[#FF5722]">#{pickupToken}</span>
+                                <FileText className="w-4 h-4 text-foreground mt-0.5" />
+                              </button>
+
+                              <div className="flex flex-col min-w-0">
+                                <span className="font-bold text-sm sm:text-base truncate text-foreground">
+                                  {job.customer ? `${job.customer} — ` : ''}{job.name}
+                                </span>
+                                <div className="flex items-center gap-2 flex-wrap text-xs text-muted-foreground mt-0.5">
+                                  <span>{job.pages || 1} page(s)</span>
+                                  <span>{job.copies || 1} copy</span>
+                                  <span className="font-medium text-foreground">
+                                    {job.color_mode === 'color' ? 'Color' : 'B&W'}
+                                  </span>
+                                  {targetPrinter && (
+                                    <span className="truncate max-w-[140px]">Printer: {targetPrinter}</span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col items-end gap-1.5 shrink-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-sm font-black font-mono text-foreground">
+                                  {pricing.currency}{jobCost.toFixed(0)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => updateJobField(job.id, { payment_status: nextPaymentStatus() })}
+                                  title="Tap to change payment status"
+                                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border cursor-pointer transition-transform active:scale-95 ${payStyle[payStatus]}`}
+                                >
+                                  {payLabel[payStatus]}
+                                </button>
+                              </div>
+                              <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${statusStyle[job.status]}`}>
+                                {statusLabel[job.status]}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Collapsible Print Customization Drawer (Clean by default for laymen) */}
+                          {job.status === 'pending' && isExpanded && (
+                            <div className="flex flex-wrap items-center gap-2 bg-muted/40 border border-border rounded-xl px-3 py-2.5 text-xs">
+                              <div className="flex items-center gap-1 bg-background border border-border rounded-lg px-1.5 py-1">
+                                <span className="text-muted-foreground mr-1">Copies:</span>
+                                <button
+                                  type="button"
+                                  onClick={() => updateJobField(job.id, { copies: Math.max(1, (job.copies || 1) - 1) })}
+                                  className="p-0.5 hover:bg-muted rounded"
+                                >
+                                  <Minus className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="font-mono font-bold px-1.5">{job.copies || 1}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => updateJobField(job.id, { copies: Math.min(99, (job.copies || 1) + 1) })}
+                                  className="p-0.5 hover:bg-muted rounded"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateJobField(job.id, { color_mode: job.color_mode === 'color' ? 'bw' : 'color' })
+                                }
+                                className={`px-2.5 py-1.5 rounded-lg font-semibold border transition-colors ${
+                                  job.color_mode === 'color'
+                                    ? 'bg-indigo-500/15 text-indigo-500 border-indigo-500/30'
+                                    : 'bg-background text-foreground border-border'
+                                }`}
+                              >
+                                {job.color_mode === 'color' ? 'Color Print' : 'B&W Print'}
+                              </button>
+
+                              <select
+                                value={job.duplex || 'simplex'}
+                                onChange={e => updateJobField(job.id, { duplex: e.target.value as DuplexMode })}
+                                className="bg-background border border-border rounded-lg px-2.5 py-1.5 font-semibold outline-none cursor-pointer"
+                              >
+                                <option value="simplex">1-Sided</option>
+                                <option value="duplexlong">2-Sided (Long Edge)</option>
+                                <option value="duplexshort">2-Sided (Short Edge)</option>
+                              </select>
+
+                              <input
+                                type="text"
+                                value={job.page_range || ''}
+                                onChange={e => updateJobField(job.id, { page_range: e.target.value })}
+                                placeholder="Pages (e.g. 1-5)"
+                                className="bg-background border border-border rounded-lg px-2.5 py-1.5 font-mono text-xs w-32 outline-none focus:ring-1 focus:ring-primary"
+                              />
+
+                              <button
+                                type="button"
+                                onClick={() => updateJobField(job.id, { rotation: ((job.rotation || 0) + 90) % 360 })}
+                                className="inline-flex items-center gap-1 bg-background border border-border rounded-lg px-2.5 py-1.5 font-semibold hover:bg-muted"
+                              >
+                                <RotateCw className="w-3.5 h-3.5" />
+                                <span>{job.rotation || 0}°</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleMoveJobToTop(job.id)}
+                                className="ml-auto inline-flex items-center gap-1 bg-background border border-border rounded-lg px-2.5 py-1.5 font-semibold hover:bg-muted text-muted-foreground hover:text-foreground"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" /> Priority Top
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Bottom Action Bar */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/50">
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => setPreviewJob(job)}
+                                className="gap-1.5 h-8 text-xs text-muted-foreground hover:text-foreground"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Preview
+                              </Button>
+
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => handlePrintReceipt(job)}
+                                className="gap-1.5 h-8 text-xs text-muted-foreground hover:text-foreground"
+                              >
+                                <Receipt className="w-3.5 h-3.5" /> Receipt
+                              </Button>
+
+                              {job.status === 'pending' && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setPreviewJob(job)}
+                                  className="gap-1.5 h-8 text-xs border-border hover:border-[#FF5722] hover:text-[#FF5722]"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  <span>Customize &amp; Preview</span>
+                                </Button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              {(job.status === 'completed' || job.status === 'error') && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleReprintJob(job)}
+                                  className="h-8 text-xs border-brand-teal/40 text-brand-teal hover:bg-brand-teal/10 gap-1.5 font-semibold"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" /> Reprint
+                                </Button>
+                              )}
+
+                              {job.status === 'pending' && (
+                                <>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => handleRejectJob(job)}
+                                    className="text-red-500 hover:text-red-600 hover:bg-red-500/10 border-red-500/20 h-8 text-xs"
+                                  >
+                                    <X className="w-3.5 h-3.5 mr-1" /> Reject
+                                  </Button>
+
+                                  <Button
+                                    size="sm"
+                                    onClick={() =>
+                                      job.channel === 'cloud'
+                                        ? handleAcceptCloudJob(job)
+                                        : handleAcceptLocalJob(job)
+                                    }
+                                    className="h-8 px-4 text-xs bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 font-semibold rounded-lg shadow-sm"
+                                  >
+                                    <Check className="w-3.5 h-3.5" /> Accept &amp; Print
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* PANEL 2: CUSTOMER QR & STANDEE */}
+            {activePanel === 'qr' && (
+              <section className="flex flex-col gap-4">
+                <div>
+                  <h2 className="text-lg font-bold text-foreground">Customer Upload QR &amp; Standee</h2>
+                  <p className="text-xs text-muted-foreground">
+                    Customers scan this permanent QR code from their phone to send PDFs or ID card photos to your counter.
+                  </p>
+                </div>
+
+                <div className="bg-card border border-border rounded-2xl p-6 shadow-sm flex flex-col sm:flex-row items-center gap-6">
+                  <div
+                    className="p-3 bg-white rounded-2xl shadow-md border border-slate-200 cursor-pointer shrink-0"
+                    onClick={() => {
+                      setModalQrTab('cloud')
+                      setShowQrModal(true)
+                    }}
+                    title="Click to enlarge QR"
+                  >
+                    <QRCodeSVG
+                      id="permanent-counter-qr"
+                      value={permanentCustomerUrl}
+                      size={160}
+                      level="M"
+                      includeMargin={false}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-4 flex-1 w-full min-w-0">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div>
+                        <h3 className="font-bold text-base text-foreground">{shopName || 'Your Print Shop'}</h3>
+                        <span className="text-xs font-mono text-muted-foreground">Shop ID: {shopId || 'Not configured'}</span>
+                      </div>
+                      {!shopLocked && (
+                        <Button variant="outline" size="sm" onClick={() => setShowShopModal(true)} className="text-xs h-8">
+                          Set Shop ID
+                        </Button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Direct Upload Link</label>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs bg-muted/50 border border-border px-3 py-2 rounded-xl select-all truncate flex-1">
+                          {permanentCustomerUrl}
+                        </span>
+                        <Button variant="outline" size="sm" onClick={handleCopyLink} className="h-9 px-3 text-xs gap-1.5 shrink-0">
+                          {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedLink ? 'Copied' : 'Copy'}</span>
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between p-3 rounded-xl bg-muted/40 border border-border">
+                      <div className="flex flex-col">
+                        <span className="text-xs font-semibold">Auto-Print Incoming Cloud Orders</span>
+                        <span className="text-[11px] text-muted-foreground">Automatically print without clicking Accept</span>
+                      </div>
+                      <Switch checked={autoPrintCloud} onCheckedChange={setAutoPrintCloud} />
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        onClick={handlePrintPermanentQrCard}
+                        className="bg-[#FF5722] hover:bg-[#E64A19] text-white font-semibold text-xs h-9 gap-1.5"
+                      >
+                        <Printer className="w-4 h-4" /> Print Counter Standee
+                      </Button>
+                      <Button
+                        variant="outline"
+                        onClick={() => window.open(permanentCustomerUrl, '_blank')}
+                        className="text-xs h-9 gap-1.5"
+                      >
+                        <ExternalLink className="w-4 h-4" /> Open Customer Page
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* PANEL 3: PRINTERS & LOCAL WI-FI */}
+            {activePanel === 'printers' && (
+              <section className="flex flex-col gap-5">
+                <div>
+                  <h2 className="text-lg font-bold text-foreground">Printers &amp; Local Wi-Fi</h2>
+                  <p className="text-xs text-muted-foreground">
+                    Choose which physical printers handle Black &amp; White vs. Color jobs, and share printers over local Wi-Fi.
+                  </p>
+                </div>
+
+                {/* Dual Printer Assignment */}
+                <div className="bg-card border border-border rounded-2xl p-5 shadow-sm grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="p-4 bg-muted/40 border border-border rounded-xl flex flex-col gap-2">
+                    <span className="text-xs font-bold text-foreground">Black &amp; White Printer</span>
+                    <span className="text-[11px] text-muted-foreground">Used for standard documents &amp; Xerox</span>
+                    <select
+                      value={selectedBwPrinter}
+                      onChange={e => setSelectedBwPrinter(e.target.value)}
+                      className="w-full text-sm font-medium bg-background border border-border rounded-lg p-2.5 outline-none text-foreground cursor-pointer"
+                    >
+                      {usablePrinters.length === 0 && <option value="">No printers found</option>}
+                      {usablePrinters.map(p => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} {p.online ? '(Online)' : '(Offline)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="p-4 bg-muted/40 border border-border rounded-xl flex flex-col gap-2">
+                    <span className="text-xs font-bold text-foreground">Color Printer</span>
+                    <span className="text-[11px] text-muted-foreground">Used for color photos, cards &amp; forms</span>
+                    <select
+                      value={selectedColorPrinter}
+                      onChange={e => setSelectedColorPrinter(e.target.value)}
+                      className="w-full text-sm font-medium bg-background border border-border rounded-lg p-2.5 outline-none text-foreground cursor-pointer"
+                    >
+                      <option value="">Same as B&amp;W Printer</option>
+                      {usablePrinters.map(p => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} {p.online ? '(Online)' : '(Offline)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Local Wi-Fi & LAN Bridge */}
+                <div className="bg-card border border-border rounded-2xl p-5 shadow-sm flex flex-col gap-4">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                        <Wifi className="w-4 h-4 text-sky-500" /> Local Wi-Fi &amp; Windows LAN Bridge
+                      </h3>
+                      <p className="text-xs text-muted-foreground">
+                        Print directly from phones or other Windows PCs on the same router without internet.
+                      </p>
+                    </div>
+                    <Button size="sm" variant="outline" onClick={handlePrintLocalQrCard} className="gap-1.5 text-xs h-8">
+                      <Printer className="w-3.5 h-3.5" /> Print Wi-Fi Standee
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-col gap-2">
+                    <HostOption
+                      title="This PC (Share local printer over Wi-Fi / LAN)"
+                      subtitle={`Broadcasting as '${deviceName || 'AuraPrint'}' at ${wirelessIppUrl}`}
+                      selected={!relayStatus.forwarding}
+                      disabled={isSavingRelay}
+                      onSelect={() => selectRelayHost('')}
+                    />
+                    {discoveredHosts.map(h => (
+                      <HostOption
+                        key={h.host}
+                        title={`Send to ${h.name}`}
+                        subtitle={`Windows LAN PC · ${h.ip}:${h.port}`}
+                        address={h.ip}
+                        selected={relayStatus.forwarding && relayStatus.host === h.host}
+                        disabled={isSavingRelay}
+                        onSelect={() => selectRelayHost(h.host)}
+                      />
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Input
+                      value={relayHost}
+                      onChange={e => setRelayHost(e.target.value)}
+                      placeholder="Another PC IP (e.g. 192.168.1.15)"
+                      className="font-mono text-xs h-9 flex-1 min-w-[200px]"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isSavingRelay || !relayHost.trim()}
+                      onClick={() => selectRelayHost(relayHost.trim())}
+                      className="h-9 text-xs gap-1.5"
+                    >
+                      <Laptop className="w-3.5 h-3.5" /> Connect PC
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={relayBusy}
+                      onClick={async () => {
+                        setRelayBusy(true)
+                        try {
+                          await invoke('add_to_windows')
+                        } catch (e) {
+                          console.warn(e)
+                        } finally {
+                          setRelayBusy(false)
+                        }
+                      }}
+                      className="h-9 text-xs text-sky-500"
+                    >
+                      + Add Virtual Printer
+                    </Button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* PANEL 4: DAILY CASH REGISTER & HISTORY */}
+            {activePanel === 'accounts' && (
+              <section className="flex flex-col gap-4">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <h2 className="text-lg font-bold text-foreground">Daily Cash Register &amp; History</h2>
+                    <p className="text-xs text-muted-foreground">
+                      Track today's total collections, unpaid orders, and export accounting records.
+                    </p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handleExportCsv}
+                    className="h-9 text-xs gap-1.5 font-semibold"
+                  >
+                    <Download className="w-4 h-4 text-brand-teal" /> Export CSV Report
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="bg-card border border-border rounded-2xl p-4 flex flex-col gap-1">
+                    <span className="text-xs text-muted-foreground font-medium">Total Collection</span>
+                    <span className="text-2xl font-black text-foreground">
+                      {pricing.currency}{dailyCashStats.total.toFixed(0)}
+                    </span>
+                  </div>
+                  <div className="bg-card border border-border rounded-2xl p-4 flex flex-col gap-1">
+                    <span className="text-xs text-emerald-500 font-medium">Cash Received</span>
+                    <span className="text-2xl font-black text-emerald-500">
+                      {pricing.currency}{dailyCashStats.cash.toFixed(0)}
+                    </span>
+                  </div>
+                  <div className="bg-card border border-border rounded-2xl p-4 flex flex-col gap-1">
+                    <span className="text-xs text-brand-teal font-medium">UPI / Digital</span>
+                    <span className="text-2xl font-black text-brand-teal">
+                      {pricing.currency}{dailyCashStats.upi.toFixed(0)}
+                    </span>
+                  </div>
+                  <div className="bg-card border border-border rounded-2xl p-4 flex flex-col gap-1">
+                    <span className="text-xs text-amber-500 font-medium">Unpaid Pending</span>
+                    <span className="text-2xl font-black text-amber-500">
+                      {pricing.currency}{dailyCashStats.unpaid.toFixed(0)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-card border border-border rounded-2xl p-4 flex flex-col gap-2">
+                  <h3 className="text-sm font-bold text-foreground mb-1">Completed &amp; Recent Orders</h3>
+                  {jobs.filter(j => j.status === 'completed').length === 0 ? (
+                    <p className="text-xs text-muted-foreground py-6 text-center">No completed orders recorded yet.</p>
+                  ) : (
+                    jobs
+                      .filter(j => j.status === 'completed')
+                      .slice(0, 30)
+                      .map(job => (
+                        <div
+                          key={job.id}
+                          className="flex items-center justify-between gap-3 p-3 rounded-xl bg-muted/30 border border-border text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-foreground truncate">
+                              #{job.token || generatePickupToken(job.id)} — {job.customer || 'Walk-in'}: {job.name}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {job.pages || 1} page(s) · {job.copies || 1} copy · {job.color_mode === 'color' ? 'Color' : 'B&W'}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono font-bold text-sm">
+                              {pricing.currency}{calculateJobCost(job, pricing).toFixed(0)}
+                            </span>
+                            <Button size="sm" variant="outline" onClick={() => handlePrintReceipt(job)} className="h-7 px-2 text-[11px]">
+                              Receipt
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => handleReprintJob(job)} className="h-7 px-2 text-[11px] text-brand-teal">
+                              Reprint
+                            </Button>
+                          </div>
+                        </div>
+                      ))
+                  )}
+                </div>
+              </section>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Edit Shop ID / SaaS Modal */}
+      {showShopModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setShowShopModal(false)}
+        >
+          <div
+            className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col p-5 gap-4"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <div className="flex items-center gap-2">
+                <Store className="w-5 h-5 text-indigo-500" />
+                <h3 className="font-bold text-base">Permanent Shop Configuration</h3>
+              </div>
+              <Button variant="ghost" size="icon" onClick={() => setShowShopModal(false)} className="h-8 w-8">
+                <X className="w-4 h-4" />
+              </Button>
+            </div>
+
+            <div className="flex flex-col gap-3.5 text-xs">
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                Enter your shop details below. A permanent QR code will be generated for your counter.
+              </p>
+
+              <div>
+                <label className="font-semibold block mb-1">
+                  Shop Display Name <span className="text-red-500">*</span>
+                </label>
+                <Input
+                  value={shopName}
+                  onChange={e => {
+                    const val = e.target.value
+                    setShopName(val)
+                    // Auto-slugify if shopId is empty or was auto-generated
+                    if (!shopId || shopId === shopName.toLowerCase().replace(/[^a-z0-9]/g, '_')) {
+                      setShopId(val.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, ''))
+                    }
+                  }}
+                  placeholder="e.g. Kunal Printing &amp; Xerox"
+                  className="text-xs"
+                  required
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold">
+                    Permanent Shop ID <span className="text-red-500">*</span>
+                  </label>
+                  {shopLocked && (
+                    <span className="text-[10px] font-bold text-amber-500 inline-flex items-center gap-1">
+                      <Lock className="w-2.5 h-2.5" /> Locked
+                    </span>
+                  )}
+                </div>
+                <Input
+                  value={shopId}
+                  disabled={shopLocked}
+                  onChange={e => !shopLocked && setShopId(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))}
+                  placeholder="e.g. kunal_printing"
+                  className={`font-mono text-xs ${shopLocked ? 'opacity-70 cursor-not-allowed' : ''}`}
+                  required
+                />
+                <span className="text-[11px] text-muted-foreground mt-0.5 block">
+                  Lowercase alphanumeric + underscore only. QR Link: <span className="font-mono text-indigo-500">{publicAppUrl}/upload?shop={shopId || 'your_shop'}</span>
+                </span>
+              </div>
+
+              <div>
+                <label className="font-semibold block mb-1">Owner / Counter Name</label>
+                <Input
+                  value={ownerName}
+                  onChange={e => setOwnerName(e.target.value)}
+                  placeholder="e.g. Kunal Kumar"
+                  className="text-xs"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold">Public Web App Domain</label>
+                  <span className="text-[10px] font-bold text-amber-500 inline-flex items-center gap-1">
+                    <Lock className="w-2.5 h-2.5" /> Locked
+                  </span>
+                </div>
+                <Input
+                  value={PERMANENT_PUBLIC_URL}
+                  disabled
+                  className="font-mono text-xs opacity-70 cursor-not-allowed"
+                />
+                <span className="text-[11px] text-muted-foreground mt-0.5 block">
+                  Permanent customer portal domain.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+              <Button variant="outline" size="sm" onClick={() => setShowShopModal(false)}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                onClick={handleSaveShop}
+                disabled={isSavingShop}
+                className="bg-[#FF5722] hover:bg-[#E64A19] text-white font-semibold gap-1.5"
+              >
+                {isSavingShop ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                Save &amp; Sync to Cloud
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Enlarged QR Modal */}
+      {showQrModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setShowQrModal(false)}
+        >
+          <div
+            className="bg-card border border-border rounded-2xl shadow-2xl p-6 flex flex-col items-center gap-4 max-w-sm w-full text-center"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between w-full">
+              <span className="font-bold text-sm text-foreground">{shopName}</span>
+              <Button variant="ghost" size="icon" onClick={() => setShowQrModal(false)} className="h-8 w-8">
+                <X className="w-4 h-4" />
+              </Button>
+            </div>
+
+            {/* QR Image */}
+            <div className="p-3 bg-white rounded-2xl shadow-md border border-slate-200">
+              <QRCodeSVG
+                id="modal-cloud-qr"
+                value={permanentCustomerUrl}
+                size={220}
+                level="M"
+                includeMargin={false}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1 w-full text-center">
+              <span className="text-[11px] font-semibold text-muted-foreground">
+                ☁️ Permanent Customer Self-Service QR (Any Internet / 4G / 5G)
+              </span>
+              <div className="font-mono text-xs px-3 py-1.5 rounded-lg select-all break-all text-indigo-600 bg-indigo-500/10">
+                {permanentCustomerUrl}
+              </div>
+            </div>
+
+            <div className="flex gap-2 w-full pt-1">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleCopyLink}
+                className="flex-1 text-xs"
+              >
+                {copiedLink ? 'Copied! ✓' : 'Copy Cloud Link'}
+              </Button>
+              <Button
+                size="sm"
+                onClick={handlePrintPermanentQrCard}
+                className="flex-1 text-xs text-white bg-[#FF5722] hover:bg-[#E64A19]"
+              >
+                Print Standee
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Settings Modal (Organized & Clean) */}
+      {showSettings && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" onClick={() => setShowSettings(false)}>
+          <div className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden flex flex-col max-h-[88vh]" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-4 border-b border-border">
+              <div className="flex items-center gap-2">
+                <Settings className="w-5 h-5 text-primary" />
+                <h2 className="text-base font-semibold">Settings &amp; Configuration</h2>
+              </div>
+              <Button variant="ghost" size="icon" onClick={() => setShowSettings(false)} className="h-8 w-8">
+                <X className="w-4 h-4" />
+              </Button>
+            </div>
+
+            {/* Settings Tabs */}
+            <div className="flex border-b border-border bg-muted/40 px-3 pt-2 gap-1 overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setSettingsTab('cloud')}
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg transition-colors border-b-2 flex items-center gap-1.5 ${settingsTab === 'cloud' ? 'border-[#FF5722] text-[#FF5722] bg-card' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
+              >
+                <Cloud className="w-3.5 h-3.5" /> Cloud SaaS &amp; Shop ID
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab('network')}
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg transition-colors border-b-2 flex items-center gap-1.5 ${settingsTab === 'network' ? 'border-primary text-primary bg-card' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
+              >
+                <Network className="w-3.5 h-3.5" /> Wi-Fi LAN
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab('firewall')}
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg transition-colors border-b-2 flex items-center gap-1.5 ${settingsTab === 'firewall' ? 'border-primary text-primary bg-card' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" /> Firewall
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab('printers')}
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg transition-colors border-b-2 flex items-center gap-1.5 ${settingsTab === 'printers' ? 'border-primary text-primary bg-card' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
+              >
+                <Printer className="w-3.5 h-3.5" /> Printers
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab('pricing')}
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg transition-colors border-b-2 flex items-center gap-1.5 ${settingsTab === 'pricing' ? 'border-[#FF5722] text-[#FF5722] bg-card' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
+              >
+                <IndianRupee className="w-3.5 h-3.5" /> Pricing &amp; PIN
+              </button>
+            </div>
+
+            <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4 text-xs">
+              {/* Tab: Cloud SaaS */}
+              {settingsTab === 'cloud' && (
+                <div className="flex flex-col gap-4">
+                  <div className="p-3.5 bg-brand-teal/10 border border-brand-teal/20 rounded-xl flex items-center justify-between">
+                    <div>
+                      <span className="font-bold text-brand-teal text-xs block">Cloudflare Edge Architecture Status</span>
+                      <span className="text-[11px] text-muted-foreground">Workers API + D1 SQLite + R2 Storage</span>
+                    </div>
+                    <span className="text-xs font-bold text-emerald-500 bg-emerald-500/15 px-2 py-0.5 rounded-full">
+                      Connected 🟢
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="font-semibold text-foreground text-xs">Permanent Shop ID</label>
+                      {shopLocked && (
+                        <span className="text-[10px] font-bold text-amber-500 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full inline-flex items-center gap-1">
+                          <Lock className="w-2.5 h-2.5" /> Locked
+                        </span>
+                      )}
+                    </div>
+                    <Input
+                      value={shopId}
+                      disabled={shopLocked}
+                      onChange={e => {
+                        if (shopLocked) return
+                        const val = e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_')
+                        setShopId(val)
+                        localStorage.setItem('nearby_shop_unique_id', val)
+                      }}
+                      className={`font-mono text-xs ${shopLocked ? 'opacity-70 cursor-not-allowed' : ''}`}
+                      placeholder="e.g. kunal_print"
+                    />
+                    <span className="text-[11px] text-muted-foreground">
+                      {shopLocked
+                        ? 'Your Permanent Shop ID is locked to protect your printed QR standee.'
+                        : 'Choose carefully — once saved, Shop ID cannot be changed.'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="font-semibold text-foreground text-xs">Shop Name</label>
+                    <Input
+                      value={shopName}
+                      onChange={e => {
+                        const val = e.target.value
+                        setShopName(val)
+                        localStorage.setItem('nearby_shop_name', val)
+                      }}
+                      className="text-xs"
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="font-semibold text-foreground text-xs">Public Customer Portal Domain</label>
+                      <span className="text-[10px] font-bold text-amber-500 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full inline-flex items-center gap-1">
+                        <Lock className="w-2.5 h-2.5" /> Locked
+                      </span>
+                    </div>
+                    <Input
+                      value={PERMANENT_PUBLIC_URL}
+                      disabled
+                      className="font-mono text-xs opacity-70 cursor-not-allowed"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 mt-1">
+                    <Button
+                      onClick={handleSaveShop}
+                      disabled={isSavingShop}
+                      className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs"
+                    >
+                      {isSavingShop ? 'Saving…' : 'Save & Sync Shop Info'}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={handleSignOut}
+                      className="text-red-500 hover:text-red-600 hover:bg-red-500/10 border-red-500/20 text-xs gap-1.5"
+                    >
+                      <LogOut className="w-3.5 h-3.5" /> Sign Out
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Tab: Wi-Fi LAN */}
+              {settingsTab === 'network' && (
+                <div className="flex flex-col gap-4">
+                  {/* 1. Wireless Connection (IPP Address) */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wider flex items-center gap-1.5">
+                      <Wifi className="w-3.5 h-3.5 text-sky-500" /> Wireless Connection (IPP Address)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs bg-background border border-border px-2.5 py-2 rounded-lg text-foreground font-semibold select-all truncate flex-1">
+                        {wirelessIppUrl}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={handleCopyIpp}
+                        className="h-9 px-3 text-xs gap-1.5 shrink-0"
+                      >
+                        {copiedIpp ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedIpp ? 'Copied!' : 'Copy IPP'}</span>
+                      </Button>
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">
+                      Use this IPP address to print directly from Android / iPhone / Mac on the same Wi-Fi router.
+                    </span>
+                  </div>
+
+                  {/* 2. Customer Web Portal URL (Shop Wi-Fi) */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wider flex items-center gap-1.5">
+                      <Globe className="w-3.5 h-3.5 text-purple-500" /> Local Customer Web Portal URL (Shop Wi-Fi)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs bg-background border border-border px-2.5 py-2 rounded-lg text-primary font-semibold select-all truncate flex-1">
+                        {localPortalUrl}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={handleCopyLocalLink}
+                        className="h-9 px-3 text-xs gap-1.5 shrink-0"
+                      >
+                        {copiedLocalLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedLocalLink ? 'Copied!' : 'Copy Link'}</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => window.open(localPortalUrl, '_blank')}
+                        className="h-9 px-2 text-xs gap-1 shrink-0 text-muted-foreground hover:text-foreground"
+                        title="Open in Browser"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* 3. Active Network Adapter IP */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="font-semibold text-foreground text-xs">Active Network Adapter IP</label>
+                    <select
+                      value={activeIp}
+                      onChange={e => {
+                        setSelectedIp(e.target.value)
+                        localStorage.setItem('nearby_selected_ip', e.target.value)
+                      }}
+                      className="font-mono bg-background border border-border rounded-lg p-2 outline-none text-foreground cursor-pointer text-xs"
+                    >
+                      {localIps.map(ip => (
+                        <option key={ip} value={ip}>{ip}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* 4. Local Wi-Fi Broadcast Toggle */}
+                  <div className="p-3 bg-muted/40 border border-border rounded-xl flex items-center justify-between">
+                    <div>
+                      <span className="font-semibold block text-xs">Local Wi-Fi IPP &amp; mDNS Broadcast</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {isBroadcasting ? 'Broadcasting on local network (Port 8631)' : 'Broadcast currently disabled'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full ${isBroadcasting ? 'bg-emerald-500 animate-pulse' : 'bg-red-500'}`} />
+                      <Switch
+                        checked={isBroadcasting}
+                        onCheckedChange={toggleBroadcast}
+                      />
+                    </div>
+                  </div>
+
+                  {/* 5. Local Wi-Fi Auto-Print Controls */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="flex items-center justify-between p-2.5 rounded-xl bg-muted/40 border border-border">
+                      <div className="flex items-center gap-2">
+                        <Wifi className="w-3.5 h-3.5 text-sky-500" />
+                        <span className="text-xs font-semibold">Auto-Print: Wi-Fi Direct</span>
+                      </div>
+                      <Switch
+                        checked={autoPrintWifi}
+                        onCheckedChange={setAutoPrintWifi}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between p-2.5 rounded-xl bg-muted/40 border border-border">
+                      <div className="flex items-center gap-2">
+                        <Globe className="w-3.5 h-3.5 text-purple-500" />
+                        <span className="text-xs font-semibold">Auto-Print: Web Portal</span>
+                      </div>
+                      <Switch
+                        checked={autoPrintWeb}
+                        onCheckedChange={setAutoPrintWeb}
+                      />
+                    </div>
+                  </div>
+
+                  {/* 6. Wi-Fi Stand Card */}
+                  <div className="flex justify-end pt-1">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handlePrintLocalQrCard}
+                      className="gap-1.5 text-xs h-8"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      Print Local Wi-Fi Standee
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Tab: Firewall */}
+              {settingsTab === 'firewall' && (
+                <div className="flex flex-col gap-3">
+                  <div className="p-3 bg-muted/40 border border-border rounded-xl flex items-center justify-between">
+                    <div>
+                      <span className="font-semibold block text-xs">Windows Firewall Port 8631</span>
+                      <span className="text-[11px] text-muted-foreground">Required for mobile devices on same Wi-Fi</span>
+                    </div>
+                    <Button size="sm" onClick={handleFixFirewall} disabled={isFixingFirewall} className="text-xs h-7">
+                      {isFixingFirewall ? 'Allowing…' : 'Allow in Firewall'}
+                    </Button>
+                  </div>
+                  {firewallStatus && <div className="text-xs p-2 bg-muted rounded font-mono">{firewallStatus}</div>}
+                </div>
+              )}
+
+              {/* Tab: Printers List */}
+              {settingsTab === 'printers' && (
+                <div className="flex flex-col gap-2">
+                  {usablePrinters.map(p => (
+                    <div key={p.name} className="p-2.5 bg-muted/30 border border-border rounded-lg flex items-center justify-between">
+                      <span className="font-medium">{p.name}</span>
+                      <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${p.online ? 'bg-emerald-500/15 text-emerald-500' : 'bg-muted text-muted-foreground'}`}>
+                        {p.online ? 'Online' : 'Offline'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Tab: Pricing & Cashier Security */}
+              {settingsTab === 'pricing' && (
+                <div className="flex flex-col gap-4">
+                  <div className="p-3.5 bg-muted/40 border border-border rounded-xl flex flex-col gap-3">
+                    <span className="font-bold text-foreground text-xs flex items-center gap-1.5">
+                      <IndianRupee className="w-3.5 h-3.5 text-[#FF5722]" /> Per-Page Billing Rates
+                    </span>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-[11px] text-muted-foreground font-semibold block mb-1">Currency Symbol</label>
+                        <select
+                          value={pricing.currency}
+                          onChange={e => setPricing(p => ({ ...p, currency: e.target.value }))}
+                          className="w-full h-8 text-xs bg-background border border-border rounded-lg px-2"
+                        >
+                          <option value="₹">₹ (INR)</option>
+                          <option value="$">$ (USD)</option>
+                          <option value="€">€ (EUR)</option>
+                          <option value="£">£ (GBP)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-muted-foreground font-semibold block mb-1">B&amp;W 1-Sided (per page)</label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          value={pricing.bwSingle}
+                          onChange={e => setPricing(p => ({ ...p, bwSingle: Number(e.target.value) || 0 }))}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-muted-foreground font-semibold block mb-1">B&amp;W Duplex (per page)</label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          value={pricing.bwDuplex}
+                          onChange={e => setPricing(p => ({ ...p, bwDuplex: Number(e.target.value) || 0 }))}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-muted-foreground font-semibold block mb-1">Color Print (per page)</label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          value={pricing.colorSingle}
+                          onChange={e => setPricing(p => ({ ...p, colorSingle: Number(e.target.value) || 0 }))}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="col-span-2">
+                        <label className="text-[11px] text-muted-foreground font-semibold block mb-1">ID Card / Scan (per copy)</label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={pricing.cardScan}
+                          onChange={e => setPricing(p => ({ ...p, cardScan: Number(e.target.value) || 0 }))}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 bg-muted/40 border border-border rounded-xl flex flex-col gap-3">
+                    <span className="font-bold text-foreground text-xs flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-amber-500" /> Staff / Cashier Mode PIN Lock
+                    </span>
+                    <p className="text-[11px] text-muted-foreground">
+                      Set a 4-digit PIN to prevent counter staff from changing Shop ID, pricing, or signing out. Leave blank to disable lock.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        type="password"
+                        maxLength={6}
+                        value={ownerPin}
+                        onChange={e => {
+                          const val = e.target.value.replace(/\D/g, '')
+                          setOwnerPin(val)
+                          localStorage.setItem('auraprint_owner_pin', val)
+                        }}
+                        placeholder="Enter 4-digit Owner PIN"
+                        className="h-8 text-xs font-mono flex-1"
+                      />
+                      {ownerPin && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setIsStaffLocked(true)
+                            setShowSettings(false)
+                          }}
+                          className="h-8 text-xs gap-1 text-amber-500 border-amber-500/30 hover:bg-amber-500/10"
+                        >
+                          <Lock className="w-3.5 h-3.5" /> Lock Now
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Windows-Grade Split-Pane Print Studio & Live Preview Modal */}
+      {(() => {
+        const activeJob = previewJob ? (jobs.find(j => j.id === previewJob.id) || previewJob) : null
+        if (!activeJob) return null
+        const activeToken = activeJob.token || generatePickupToken(activeJob.id)
+        const activeCost = calculateJobCost(activeJob, pricing)
+        const activePrinter = activeJob.printer || getJobPrinter(activeJob.color_mode)
+        const isBw = activeJob.color_mode !== 'color'
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5"
+            onClick={() => setPreviewJob(null)}
+          >
+            <div
+              className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-5xl h-[88vh] overflow-hidden flex flex-col md:flex-row"
+              onClick={e => e.stopPropagation()}
+            >
+              {/* LEFT PANE: Windows-Style Print Controls */}
+              <div className="w-full md:w-[360px] shrink-0 border-b md:border-b-0 md:border-r border-border bg-card flex flex-col justify-between overflow-y-auto">
+                <div className="p-5 flex flex-col gap-4">
+                  {/* Modal Header */}
+                  <div className="flex items-start justify-between gap-2 pb-3 border-b border-border">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <Printer className="w-4 h-4 text-[#FF5722] shrink-0" />
+                        <h3 className="font-bold text-base text-foreground">Print</h3>
+                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-muted text-foreground">
+                          #{activeToken}
+                        </span>
+                      </div>
+                      <p className="text-xs text-muted-foreground truncate mt-0.5" title={activeJob.name}>
+                        {activeJob.name}
+                      </p>
+                    </div>
+                    <Button variant="ghost" size="icon" onClick={() => setPreviewJob(null)} className="h-8 w-8 md:hidden">
+                      <X className="w-4 h-4" />
+                    </Button>
+                  </div>
+
+                  {/* 1. Destination Printer */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-foreground">Printer</label>
+                    <select
+                      value={activePrinter}
+                      onChange={e => updateJobField(activeJob.id, { printer: e.target.value })}
+                      className="w-full h-9 text-xs font-medium bg-background border border-border rounded-lg px-2.5 outline-none text-foreground cursor-pointer focus:ring-2 focus:ring-[#FF5722]/30"
+                    >
+                      {usablePrinters.length === 0 && <option value="">No printers detected</option>}
+                      {usablePrinters.map(p => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} {p.online ? '(Ready)' : '(Offline)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* 2. Copies */}
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="text-xs font-semibold text-foreground">Copies</label>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => updateJobField(activeJob.id, { copies: Math.max(1, (activeJob.copies || 1) - 1) })}
+                        className="h-8 w-8 rounded-lg border border-border bg-background hover:bg-muted flex items-center justify-center"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={activeJob.copies || 1}
+                        onChange={e => updateJobField(activeJob.id, { copies: Math.max(1, Math.min(99, Number(e.target.value) || 1)) })}
+                        className="w-16 h-8 text-center font-mono text-xs font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => updateJobField(activeJob.id, { copies: Math.min(99, (activeJob.copies || 1) + 1) })}
+                        className="h-8 w-8 rounded-lg border border-border bg-background hover:bg-muted flex items-center justify-center"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 3. Pages */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-foreground">Pages</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => updateJobField(activeJob.id, { page_range: '' })}
+                        className={`h-8 rounded-lg border text-xs font-semibold transition-colors ${
+                          !activeJob.page_range
+                            ? 'border-[#FF5722] bg-[#FF5722]/10 text-[#FF5722]'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        All ({activeJob.pages || 1}p)
+                      </button>
+                      <input
+                        type="text"
+                        value={activeJob.page_range || ''}
+                        onChange={e => updateJobField(activeJob.id, { page_range: e.target.value })}
+                        placeholder="e.g. 1-5, 8"
+                        className="h-8 rounded-lg border border-border bg-background px-2.5 font-mono text-xs outline-none focus:ring-2 focus:ring-[#FF5722]/30"
+                      />
+                    </div>
+                  </div>
+
+                  {/* 4. Color Mode */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-foreground">Color</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => updateJobField(activeJob.id, { color_mode: 'bw' })}
+                        className={`h-8 rounded-lg border text-xs font-semibold transition-colors ${
+                          isBw
+                            ? 'border-[#303841] bg-[#303841] text-[#EFE8DD]'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Black &amp; White
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateJobField(activeJob.id, { color_mode: 'color' })}
+                        className={`h-8 rounded-lg border text-xs font-semibold transition-colors ${
+                          !isBw
+                            ? 'border-[#FF5722] bg-[#FF5722] text-white'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Color
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 5. Two-Sided (Duplex) */}
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-foreground">Print on both sides</label>
+                    <select
+                      value={activeJob.duplex || 'simplex'}
+                      onChange={e => updateJobField(activeJob.id, { duplex: e.target.value as DuplexMode })}
+                      className="w-full h-9 text-xs font-medium bg-background border border-border rounded-lg px-2.5 outline-none text-foreground cursor-pointer"
+                    >
+                      <option value="simplex">Print on one side (1-Sided)</option>
+                      <option value="duplexlong">Flip on long edge (Book)</option>
+                      <option value="duplexshort">Flip on short edge (Notepad)</option>
+                    </select>
+                  </div>
+
+                  {/* 6. Paper Size & Rotation */}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-foreground">Paper Size</label>
+                      <select
+                        value={activeJob.format === '4x6' ? '4x6' : 'A4'}
+                        onChange={e => updateJobField(activeJob.id, { format: e.target.value })}
+                        className="w-full h-8 text-xs font-medium bg-background border border-border rounded-lg px-2 outline-none text-foreground"
+                      >
+                        <option value="A4">A4 (210 × 297 mm)</option>
+                        <option value="Legal">Legal (8.5 × 14 in)</option>
+                        <option value="4x6">4 × 6 Photo</option>
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-xs font-semibold text-foreground">Orientation</label>
+                      <button
+                        type="button"
+                        onClick={() => updateJobField(activeJob.id, { rotation: ((activeJob.rotation || 0) + 90) % 360 })}
+                        className="h-8 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                        <span>Rotate {activeJob.rotation || 0}°</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 7. Billing Summary */}
+                  <div className="p-3 rounded-xl bg-muted/50 border border-border flex items-center justify-between">
+                    <div>
+                      <span className="text-[11px] text-muted-foreground block">Estimated Bill</span>
+                      <span className="text-base font-black font-mono text-foreground">
+                        {pricing.currency}{activeCost.toFixed(0)}
+                      </span>
+                    </div>
+                    <select
+                      value={activeJob.payment_status || 'unpaid'}
+                      onChange={e => updateJobField(activeJob.id, { payment_status: e.target.value as PaymentStatus })}
+                      className="h-8 text-xs font-bold bg-background border border-border rounded-lg px-2 outline-none"
+                    >
+                      <option value="unpaid">Unpaid</option>
+                      <option value="paid_cash">Paid Cash</option>
+                      <option value="paid_upi">Paid UPI</option>
+                      <option value="khata">Credit</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Sticky Bottom Print Actions */}
+                <div className="p-4 border-t border-border bg-muted/20 flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setPreviewJob(null)}
+                    className="flex-1 h-10 text-xs font-semibold"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      const j = activeJob
+                      setPreviewJob(null)
+                      if (j.status === 'completed' || j.status === 'error') {
+                        handleReprintJob(j)
+                      } else if (j.channel === 'cloud') {
+                        handleAcceptCloudJob(j)
+                      } else {
+                        handleAcceptLocalJob(j)
+                      }
+                    }}
+                    className="flex-[2] h-10 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 shadow-sm"
+                  >
+                    <Printer className="w-4 h-4" />
+                    {activeJob.status === 'completed' ? 'Reprint Now' : 'Print Now'}
+                  </Button>
+                </div>
+              </div>
+
+              {/* RIGHT PANE: Live Visual Document Preview */}
+              <div className="flex-1 bg-[#222831] flex flex-col min-w-0 min-h-[300px]">
+                <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between text-xs text-[#EFE8DD]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Eye className="w-4 h-4 text-[#76ABAE] shrink-0" />
+                    <span className="font-medium truncate">
+                      Live Preview · {isBw ? 'Black & White' : 'Color'} · {activeJob.pages || 1} page(s) × {activeJob.copies || 1}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {activeJob.file_path && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => handleOpenFile(activeJob.file_path)}
+                        className="h-7 text-[11px] text-[#EFE8DD]/80 hover:text-white hover:bg-white/10 gap-1"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" /> Open OS App
+                      </Button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPreviewJob(null)}
+                      className="hidden md:inline-flex p-1.5 rounded-lg hover:bg-white/10 text-[#EFE8DD]/70 hover:text-white"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 p-4 sm:p-6 flex items-center justify-center overflow-auto">
+                  {previewLoading ? (
+                    <div className="flex flex-col items-center gap-2 text-xs text-[#EFE8DD]/70">
+                      <Loader2 className="w-6 h-6 animate-spin text-[#76ABAE]" />
+                      <span>Loading PDF preview…</span>
+                    </div>
+                  ) : previewError ? (
+                    <div className="bg-white/5 border border-red-500/30 rounded-2xl p-8 flex flex-col items-center gap-3 text-center text-[#EFE8DD] max-w-sm">
+                      <AlertTriangle className="w-10 h-10 text-amber-400" />
+                      <div className="font-semibold text-sm">Preview Unavailable</div>
+                      <p className="text-xs text-[#EFE8DD]/70">{previewError}</p>
+                    </div>
+                  ) : resolvedPreviewUrl ? (
+                    (activeJob.format === 'pdf' ||
+                      activeJob.name.toLowerCase().endsWith('.pdf') ||
+                      (activeJob.file_url || '').toLowerCase().includes('.pdf')) ? (
+                      <div className="w-full h-full flex flex-col gap-2">
+                        <iframe
+                          ref={previewIframeRef}
+                          src={resolvedPreviewUrl}
+                          title="Document Preview"
+                          style={{
+                            filter: isBw ? 'grayscale(100%)' : 'none',
+                            transform: `rotate(${activeJob.rotation || 0}deg)`,
+                          }}
+                          className="w-full flex-1 min-h-[440px] rounded-xl border border-white/15 bg-white shadow-2xl transition-transform"
+                        />
+                        <div className="flex items-center justify-between">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try {
+                                previewIframeRef.current?.contentWindow?.focus()
+                                previewIframeRef.current?.contentWindow?.print()
+                              } catch {
+                                triggerBrowserPrint(resolvedPreviewUrl, true)
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400 hover:text-emerald-300"
+                          >
+                            <Printer className="w-3.5 h-3.5" /> Print via Chrome PDF Dialog
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => window.open(resolvedPreviewUrl, '_blank')}
+                            className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#76ABAE] hover:text-white"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" /> Open in Chrome PDF View
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-white p-3 rounded-xl shadow-2xl max-h-full flex items-center justify-center">
+                        <img
+                          src={resolvedPreviewUrl || activeJob.file_url}
+                          alt={activeJob.name}
+                          style={{
+                            filter: isBw ? 'grayscale(100%)' : 'none',
+                            transform: `rotate(${activeJob.rotation || 0}deg)`,
+                          }}
+                          className="max-h-[70vh] max-w-full object-contain transition-transform"
+                        />
+                      </div>
+                    )
+                  ) : activeJob.file_path ? (
+                    <div className="bg-white/5 border border-white/10 rounded-2xl p-8 flex flex-col items-center gap-3 text-center text-[#EFE8DD] max-w-sm">
+                      <FileText className="w-12 h-12 text-[#76ABAE]" />
+                      <div className="font-semibold text-sm">{activeJob.name}</div>
+                      <p className="text-xs text-[#EFE8DD]/60">
+                        Local spool file cached at <span className="font-mono text-[#76ABAE]">{activeJob.file_path}</span>
+                      </p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleOpenFile(activeJob.file_path)}
+                        className="border-[#76ABAE]/40 text-[#EFE8DD] hover:bg-white/10"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 mr-1.5" /> Open in System Viewer
+                      </Button>
+                    </div>
+                  ) : (
+                    <span className="text-xs text-[#EFE8DD]/50">No preview available for this job.</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {/* Owner PIN Unlock Modal */}
+      {showPinPrompt && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setShowPinPrompt(false)}
+        >
+          <form
+            onSubmit={handleUnlockWithPin}
+            onClick={e => e.stopPropagation()}
+            className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-xs p-5 flex flex-col gap-3.5"
+          >
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-amber-500" />
+              <h3 className="font-bold text-sm">Owner Settings Locked</h3>
+            </div>
+            <p className="text-[11px] text-muted-foreground">
+              Enter the Owner PIN to unlock Settings, Pricing, and Shop Configuration.
+            </p>
+            {pinError && <div className="text-[11px] text-red-500 font-semibold">{pinError}</div>}
+            <Input
+              type="password"
+              value={pinInput}
+              onChange={e => setPinInput(e.target.value)}
+              placeholder="Enter PIN…"
+              className="font-mono text-sm text-center tracking-widest"
+              autoFocus
+            />
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setShowPinPrompt(false)} className="flex-1 text-xs">
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" className="flex-1 text-xs bg-[#FF5722] hover:bg-[#E64A19] text-white font-semibold">
+                <Unlock className="w-3.5 h-3.5 mr-1" /> Unlock
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Help & Support Modal */}
+      {showHelpModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setShowHelpModal(false)}
+        >
+          <div
+            className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden flex flex-col max-h-[88vh]"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between p-4 border-b border-border">
+              <div className="flex items-center gap-2">
+                <HelpCircle className="w-5 h-5 text-sky-500" />
+                <h2 className="text-base font-semibold">Help &amp; Support</h2>
+              </div>
+              <Button variant="ghost" size="icon" onClick={() => setShowHelpModal(false)} className="h-8 w-8">
+                <X className="w-4 h-4" />
+              </Button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex flex-col gap-4 text-xs">
+              <div className="p-4 rounded-xl bg-brand-teal/10 border border-brand-teal/20 flex flex-col gap-1.5">
+                <span className="font-bold text-sm text-brand-teal">
+                  AuraPrint Support &amp; Assistance
+                </span>
+                <p className="text-muted-foreground leading-relaxed">
+                  Commercial Print Counter &amp; LAN Printer Relay Engine for Modern Print Studios &amp; Quick-Service Centers.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <a
+                  href="mailto:support@auraprint.app"
+                  className="p-3 rounded-xl bg-muted/40 border border-border hover:border-brand-teal transition-colors flex items-center gap-3"
+                >
+                  <div className="p-2 rounded-lg bg-brand-teal/15 text-brand-teal">
+                    <Mail className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block font-semibold text-foreground">Email Support</span>
+                    <span className="text-[11px] text-brand-teal font-mono truncate block">support@auraprint.app</span>
+                  </div>
+                </a>
+
+                <a
+                  href="/help"
+                  onClick={(e) => { e.preventDefault(); window.open('/help', '_blank'); }}
+                  className="p-3 rounded-xl bg-muted/40 border border-border hover:border-brand-accent transition-colors flex items-center gap-3"
+                >
+                  <div className="p-2 rounded-lg bg-brand-accent/15 text-brand-accent">
+                    <ExternalLink className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block font-semibold text-foreground">Help Center</span>
+                    <span className="text-[11px] text-brand-accent font-mono truncate block">Documentation &amp; FAQs</span>
+                  </div>
+                </a>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-muted/40 border border-border flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <span className="font-bold text-foreground block">App Updates</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      Current Version: <span className="font-mono font-semibold text-foreground">v{APP_VERSION}</span>
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={handleCheckForUpdates}
+                    disabled={updateStatus === 'checking'}
+                    className="h-8 text-xs gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${updateStatus === 'checking' ? 'animate-spin' : ''}`} />
+                    {updateStatus === 'checking' ? 'Checking…' : 'Check for Updates'}
+                  </Button>
+                </div>
+
+                {updateStatus === 'up-to-date' && (
+                  <div className="text-[11px] text-emerald-500 font-semibold flex items-center gap-1.5 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1.5 rounded-lg">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>You are on the latest version ({latestRelease?.tag || `v${APP_VERSION}`}).</span>
+                  </div>
+                )}
+
+                {updateStatus === 'available' && latestRelease && (
+                  <div className="flex items-center justify-between gap-2 bg-indigo-500/10 border border-indigo-500/30 px-3 py-2 rounded-lg">
+                    <div className="text-[11px] text-indigo-400 font-semibold">
+                      New Release Available: <span className="font-mono font-bold">{latestRelease.tag}</span>
+                      {latestRelease.name ? ` · ${latestRelease.name}` : ''}
+                    </div>
+                    <Button
+                      size="sm"
+                      onClick={() => window.open(latestRelease.url, '_blank')}
+                      className="h-7 text-[11px] bg-indigo-600 hover:bg-indigo-700 text-white gap-1 shrink-0"
+                    >
+                      <ExternalLink className="w-3 h-3" /> Download
+                    </Button>
+                  </div>
+                )}
+
+                {updateStatus === 'error' && (
+                  <div className="text-[11px] text-red-500 font-medium">
+                    Update check failed: {updateError}
+                  </div>
+                )}
+
+                {releaseHistory.length > 0 && (
+                  <div className="pt-2 border-t border-border/60 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+                      Existing Releases &amp; Rollback
+                    </div>
+                    <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
+                      {releaseHistory.map(rel => {
+                        const isCurrent = rel.tag.replace(/^v/i, '') === APP_VERSION
+                        return (
+                          <div
+                            key={rel.tag}
+                            className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-background/60 border border-border/60"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-mono font-bold text-foreground">{rel.tag}</span>
+                              {isCurrent && (
+                                <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-500 font-semibold">
+                                  Current
+                                </span>
+                              )}
+                              {rel.publishedAt && (
+                                <span className="text-muted-foreground truncate">· {rel.publishedAt}</span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {rel.windowsUrl && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => window.open(rel.windowsUrl, '_blank')}
+                                  className="h-6 px-2 text-[10px]"
+                                >
+                                  Win
+                                </Button>
+                              )}
+                              {rel.macUrl && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => window.open(rel.macUrl, '_blank')}
+                                  className="h-6 px-2 text-[10px]"
+                                >
+                                  Mac
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => window.open(rel.url, '_blank')}
+                                className="h-6 px-1.5 text-[10px]"
+                                title="Open release on GitHub"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                              </Button>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <h3 className="font-bold text-foreground text-xs uppercase tracking-wider">Quick Troubleshooting Guide</h3>
+                <div className="p-3 rounded-xl bg-muted/30 border border-border flex flex-col gap-2 leading-relaxed text-muted-foreground">
+                  <div>
+                    <strong className="text-foreground">1. Customer sees &ldquo;Counter Offline&rdquo;:</strong> Keep this AuraPrint Desktop app open on your shop PC. It sends a live heartbeat every 30 seconds.
+                  </div>
+                  <div>
+                    <strong className="text-foreground">2. Printer not printing:</strong> Check <em>Dual Printer Assignment</em> and make sure your physical printer (HP LaserJet / Epson / Canon) is selected instead of Microsoft Print to PDF.
+                  </div>
+                  <div>
+                    <strong className="text-foreground">3. Windows-to-Windows LAN Sharing:</strong> Switch to the <strong>Local Wi-Fi</strong> tab to share a printer or forward jobs to another Windows PC on the same router. Allow Port 8631 in Settings → Firewall if blocked.
+                  </div>
+                  <div>
+                    <strong className="text-foreground">4. Spam / Pending Queue Cleanup:</strong> Use the red <strong>Reject All</strong> button in the Print Queue to clear unwanted jobs and delete their cloud files immediately.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+
+    {/* Printable Counter Standee Card (Visible only during Print / PDF Export) */}
+    <div id="standee-print-area">
+      <div
+        style={{
+          border: `3px solid ${printStandeeType === 'wifi' ? '#76ABAE' : '#FF5722'}`,
+          borderRadius: '24px',
+          padding: '38px 28px',
+          maxWidth: '460px',
+          width: '100%',
+          margin: '0 auto',
+          textAlign: 'center',
+          background: '#ffffff',
+          color: '#303841',
+          fontFamily: 'system-ui, -apple-system, sans-serif',
+        }}
+      >
+        <div
+          style={{
+            display: 'inline-block',
+            background: printStandeeType === 'wifi' ? '#76ABAE18' : '#FF572214',
+            color: printStandeeType === 'wifi' ? '#5E8E91' : '#E64A19',
+            fontSize: '12px',
+            fontWeight: 800,
+            padding: '6px 14px',
+            borderRadius: '999px',
+            marginBottom: '12px',
+            border: `1px solid ${printStandeeType === 'wifi' ? '#76ABAE55' : '#FF572244'}`,
+            letterSpacing: '0.04em',
+          }}
+        >
+          {printStandeeType === 'wifi' ? '📶 LOCAL WI-FI SMART PRINT' : '🌐 SELF-SERVICE SMART PRINT'}
+        </div>
+
+        <div style={{ fontSize: '32px', fontWeight: 900, color: '#303841', margin: '0 0 4px', letterSpacing: '-0.5px' }}>
+          AuraPrint
+        </div>
+
+        <div
+          style={{
+            fontSize: '20px',
+            fontWeight: 700,
+            color: printStandeeType === 'wifi' ? '#76ABAE' : '#FF5722',
+            marginBottom: '22px',
+          }}
+        >
+          {shopName || 'AuraPrint Counter'}
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'center', margin: '20px 0' }}>
+          <div style={{ padding: '14px', background: '#ffffff', border: '2px solid #e2e8f0', borderRadius: '18px' }}>
+            <QRCodeSVG
+              value={printStandeeType === 'wifi' ? localPortalUrl : permanentCustomerUrl}
+              size={220}
+              level="M"
+              includeMargin={false}
+            />
+          </div>
+        </div>
+
+        <div style={{ fontSize: '21px', fontWeight: 800, color: '#0f172a', margin: '14px 0 6px' }}>
+          Scan to Print — Safe, Easy &amp; Fast
+        </div>
+        <div style={{ fontSize: '14px', color: '#475569', marginBottom: '18px', fontWeight: 600 }}>
+          Point your phone camera at the QR code to upload &amp; print instantly — no app or login needed.
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-around',
+            background: '#f8fafc',
+            border: '1px solid #e2e8f0',
+            borderRadius: '12px',
+            padding: '12px 8px',
+            margin: '16px 0',
+            fontSize: '12px',
+            fontWeight: 700,
+            color: '#334155',
+          }}
+        >
+          <span>🔒 100% Safe</span>
+          <span>✨ Easy 1-Tap</span>
+          <span>⚡ Fast Print</span>
+        </div>
+
+        <div
+          style={{
+            fontFamily: 'monospace',
+            fontSize: '12px',
+            color: printStandeeType === 'wifi' ? '#2563eb' : '#4f46e5',
+            background: printStandeeType === 'wifi' ? '#eff6ff' : '#f5f3ff',
+            border: `1px solid ${printStandeeType === 'wifi' ? '#bfdbfe' : '#ddd6fe'}`,
+            padding: '8px 14px',
+            borderRadius: '8px',
+            display: 'inline-block',
+            wordBreak: 'break-all',
+            marginTop: '6px',
+            fontWeight: 600,
+          }}
+        >
+          {printStandeeType === 'wifi' ? localPortalUrl : permanentCustomerUrl}
+        </div>
+
+        <div style={{ marginTop: '22px', fontSize: '11px', color: '#64748b', fontWeight: 500 }}>
+          Files are automatically deleted immediately after printing.
+        </div>
+      </div>
+    </div>
+    </>
+  )
+}

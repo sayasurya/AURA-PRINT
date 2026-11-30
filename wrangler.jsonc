@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "auraprint",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "auraprint-db",
+      "database_id": "dc8d59b8-bd57-45f3-b977-1ade90565440"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "auraprint-temp-docs"
+    }
+  ],
+  "vars": {
+    "SUPER_ADMIN_EMAIL": "suryasaya096@gmail.com"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

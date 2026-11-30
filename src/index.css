@@ -1,0 +1,210 @@
+/* hallmark: 2.0.0 · AuraPrint Design System · palette: efe8dd-76abae-303841-ff5722 */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+    /* Palette Tokens: #EFE8DD, #76ABAE, #303841, #FF5722 */
+    --background: 37 35% 90%;          /* #EFE8DD Warm Cream */
+    --foreground: 212 15% 22%;         /* #303841 Deep Charcoal */
+    --card: 37 40% 96%;                /* Light Ivory card surface */
+    --card-foreground: 212 15% 22%;    /* #303841 */
+    --primary: 14 100% 57%;            /* #FF5722 Flame Orange */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 183 26% 57%;          /* #76ABAE Slate Teal */
+    --secondary-foreground: 212 15% 22%;
+    --muted: 37 25% 84%;               /* Muted Cream */
+    --muted-foreground: 212 12% 40%;   /* Slate Charcoal text */
+    --border: 37 20% 78%;              /* Warm boundary border */
+    --radius: 0.75rem;
+
+    /* Semantic Brand Direct Tokens */
+    --brand-cream: #EFE8DD;
+    --brand-teal: #76ABAE;
+    --brand-charcoal: #303841;
+    --brand-accent: #FF5722;
+  }
+
+  .dark {
+    color-scheme: dark;
+    /* Dark Surface Palette Tokens */
+    --background: 212 18% 18%;         /* #242B33 Deep Obsidian Slate */
+    --foreground: 37 35% 92%;          /* #EFE8DD Soft Warm Cream */
+    --card: 212 15% 22%;               /* #303841 Deep Charcoal */
+    --card-foreground: 37 35% 92%;     /* #EFE8DD */
+    --primary: 14 100% 57%;            /* #FF5722 Vivid Coral Orange */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 183 26% 57%;          /* #76ABAE Slate Teal */
+    --secondary-foreground: 0 0% 100%;
+    --muted: 212 15% 28%;              /* Dark Slate Muted */
+    --muted-foreground: 183 20% 72%;   /* Muted Slate Teal */
+    --border: 212 14% 30%;             /* Charcoal Border */
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html, body {
+    overflow-x: clip;
+    min-height: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "rlig" 1, "calt" 1;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  /* Hallmark floor: focus-visible */
+  :focus-visible {
+    outline: 2px solid #FF5722;
+    outline-offset: 2px;
+  }
+
+  /* Hallmark floor: reduced-motion support */
+  @media (prefers-reduced-motion: reduce) {
+    *, ::before, ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* AuraPrint 4-Quadrant Logo Loader - Palette: #FF5722, #76ABAE, #303841, #EFE8DD */
+.np-loader-wrapper {
+  position: relative;
+  width: 260px;
+  height: 260px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.np-glow-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  padding: 6px;
+  background: conic-gradient(
+    from 0deg,
+    #FF5722,
+    #76ABAE,
+    #303841,
+    #EFE8DD,
+    #76ABAE,
+    #FF5722
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: npRotateRing 1.8s linear infinite;
+  filter: drop-shadow(0 0 12px rgba(255, 87, 34, 0.35));
+}
+
+.np-logo-grid {
+  width: 164px;
+  height: 164px;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+  gap: 10px;
+  z-index: 2;
+}
+
+.np-tile {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  box-shadow: 0 4px 14px rgba(48, 56, 65, 0.16);
+  animation: npTilePulse 2s infinite ease-in-out;
+}
+
+.np-tile-printer {
+  background-color: #FF5722;
+  border-radius: 18px 4px 4px 4px;
+  animation-delay: 0s;
+}
+
+.np-tile-location {
+  background-color: #76ABAE;
+  border-radius: 4px 18px 4px 4px;
+  animation-delay: 0.25s;
+}
+
+.np-tile-mobile {
+  background-color: #303841;
+  border-radius: 4px 4px 4px 18px;
+  animation-delay: 0.75s;
+}
+
+.np-tile-secure {
+  background-color: #5B8D90;
+  border-radius: 4px 4px 18px 4px;
+  animation-delay: 0.5s;
+}
+
+.np-tile svg {
+  width: 48px;
+  height: 48px;
+}
+
+.np-signal-wave {
+  animation: npWaveBlink 1.5s infinite ease-in-out alternate;
+}
+
+@keyframes npRotateRing {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes npTilePulse {
+  0%, 100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+  50% {
+    transform: scale(0.94);
+    filter: brightness(1.08);
+  }
+}
+
+@keyframes npWaveBlink {
+  0% { opacity: 0.35; }
+  100% { opacity: 1; }
+}
+
+/* Standee Print Mode */
+#standee-print-area {
+  display: none;
+}
+
+@media print {
+  html, body {
+    background: #ffffff !important;
+    color: #303841 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  #app-main-ui {
+    display: none !important;
+  }
+  #standee-print-area {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    width: 100%;
+    background: #ffffff !important;
+    padding: 24px;
+  }
+}
