@@ -700,6 +700,27 @@ export default function App() {
       .catch(() => {})
   }, [])
 
+  const PRINTED_CACHE_PREFIX = 'auraprint_printed_history_'
+  const getPrintedHistoryCacheKey = (userId: string, activeShopId: string) =>
+    `${PRINTED_CACHE_PREFIX}${userId.toLowerCase()}_${activeShopId.toLowerCase()}`
+
+  const invalidatePrintedHistoryCache = (userId?: string, activeShopId?: string) => {
+    try {
+      if (userId && activeShopId) {
+        sessionStorage.removeItem(getPrintedHistoryCacheKey(userId, activeShopId))
+        return
+      }
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i)
+        if (k && k.startsWith(PRINTED_CACHE_PREFIX)) {
+          sessionStorage.removeItem(k)
+        }
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
   // Cloudflare D1 Direct Query + 3-Second Edge Polling (strictly scoped to authenticated shopkeeper)
   useEffect(() => {
     const activeShopId = (shopId || '').trim().toLowerCase()
@@ -740,19 +761,47 @@ export default function App() {
       }
     }
 
-    // Fetch recent printed history once on sign-in (avoids extra D1 reads in the 3s polling loop)
-    auraApi
-      .fetchJobs(activeShopId, 'printed')
-      .then(history => {
-        if (!history || history.length === 0) return
-        const printedHistory = history.slice(0, 50).map(cj => mapCloudJobToPrintJob(cj, 'completed'))
-        setJobs(prev => {
-          const existingIds = new Set(prev.map(j => j.id))
-          const missing = printedHistory.filter(j => !existingIds.has(j.id))
-          return missing.length > 0 ? [...prev, ...missing] : prev
-        })
+    const userKey = String(authSession?.user?.id || authSession?.user?.email || 'user')
+    const cacheKey = getPrintedHistoryCacheKey(userKey, activeShopId)
+    const mergePrintedHistory = (history: CloudPrintJob[]) => {
+      if (!history || history.length === 0) return
+      const printedHistory = history.slice(0, 50).map(cj => mapCloudJobToPrintJob(cj, 'completed'))
+      setJobs(prev => {
+        const existingIds = new Set(prev.map(j => j.id))
+        const missing = printedHistory.filter(j => !existingIds.has(j.id))
+        return missing.length > 0 ? [...prev, ...missing] : prev
       })
-      .catch(() => {})
+    }
+
+    // Fetch recent printed history once on sign-in / launch (cached in sessionStorage per user; strictly outside 3s polling loop)
+    let loadedFromSession = false
+    try {
+      const cachedRaw = sessionStorage.getItem(cacheKey)
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw)
+        if (Array.isArray(parsed)) {
+          mergePrintedHistory(parsed as CloudPrintJob[])
+          loadedFromSession = true
+        }
+      }
+    } catch {
+      sessionStorage.removeItem(cacheKey)
+    }
+
+    if (!loadedFromSession) {
+      auraApi
+        .fetchJobs(activeShopId, 'printed')
+        .then(history => {
+          const top50 = Array.isArray(history) ? history.slice(0, 50) : []
+          try {
+            sessionStorage.setItem(cacheKey, JSON.stringify(top50))
+          } catch {
+            // Ignore quota errors
+          }
+          mergePrintedHistory(top50)
+        })
+        .catch(() => {})
+    }
 
     const fetchPendingCloudJobs = async () => {
       try {
@@ -992,6 +1041,7 @@ export default function App() {
 
   const handleSignOut = async () => {
     clearShopToken()
+    invalidatePrintedHistoryCache()
     setAuthSession(null)
     setAuthError('')
     setNeedsShopSetup(false)
@@ -1607,6 +1657,7 @@ export default function App() {
         return
       }
       await auraApi.updateJobStatus(job.cloud_job_id, 'printed').catch(() => {})
+      invalidatePrintedHistoryCache()
       setJobs(prev =>
         prev.map(j =>
           j.id === job.id
@@ -1673,6 +1724,7 @@ export default function App() {
 
       // 4. Update status in Cloudflare D1 & AUTO-DELETE file from R2
       await auraApi.updateJobStatus(job.cloud_job_id, 'printed').catch(() => {})
+      invalidatePrintedHistoryCache()
 
       setJobs(prev =>
         prev.map(j =>
@@ -1698,6 +1750,7 @@ export default function App() {
         try {
           // Cloudflare D1 update + R2 auto-delete
           await auraApi.updateJobStatus(job.cloud_job_id, 'rejected')
+          invalidatePrintedHistoryCache()
         } catch (e) {
           console.warn('Reject error:', e)
         }
@@ -1784,6 +1837,7 @@ export default function App() {
       const cloudJobs = pendingList.filter(j => j.channel === 'cloud' && j.cloud_job_id)
       if (cloudJobs.length > 0) {
         await auraApi.rejectAllPending(shopId)
+        invalidatePrintedHistoryCache()
       }
 
       const localJobs = pendingList.filter(j => j.channel !== 'cloud')
